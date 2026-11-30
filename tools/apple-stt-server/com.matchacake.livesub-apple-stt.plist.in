@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- LiveSub backup STT (Apple on-device SpeechAnalyzer). Resident node front (front.js) listens on
+     the LAN and Tailscale addresses and starts one livesub-apple-stt process per connection over
+     pipes. See tools/apple-stt-server/README.md in the livesub repo. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.matchacake.livesub-apple-stt</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>@NODE@</string>
+    <string>@APP@/front.js</string>
+@LISTENS@
+    <string>--max-conns</string><string>8</string>
+    <string>--</string>
+    <string>@APP@/bin/livesub-apple-stt</string>
+    <string>serve</string>
+    <string>--max-sessions</string><string>3</string>
+    <string>--engine</string><string>transcriber</string>
+    <string>--fast</string><string>1</string>
+    <string>--idle-timeout</string><string>60</string>
+    <string>--timeout</string><string>7300</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>10</integer>
+  <key>ProcessType</key><string>Standard</string>
+  <key>StandardOutPath</key><string>@LOG@</string>
+  <key>StandardErrorPath</key><string>@LOG@</string>
+</dict>
+</plist>

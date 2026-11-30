@@ -31,7 +31,9 @@ Bot Pool:
 - `internal/bot/` — Bot interface, BilibiliBot, Pool (uses `github.com/MatchaCake/bilibili_dm_lib`)
 - `internal/controller/` — Translation routing, ordered sender, pause control
 - `internal/audio/` — ffmpeg capture (`capture.go`), Bilibili stream URL fetch (`bilibili.go`)
-- `internal/stt/` — Google Cloud STT streaming client with auto-reconnect
+- `internal/stt/` — Google Cloud STT streaming client with auto-reconnect; `apple.go` backup recognizer client, `failover.go` switch policy + Google probe
+- `tools/apple-stt-server/` — the backup recognizer service on the Mac mini (Swift + node front, own README)
+- `cmd/sttbench/` — compare recognizers on recorded audio (`bench`) and rehearse failover (`drill`); never touches Bilibili
 - `internal/translate/` — Gemini translation client (target lang per-call)
 - `internal/web/` — HTTP server, auth, control panel, admin panel
 - `internal/auth/` — SQLite user/session/account management, Bilibili QR login
@@ -155,6 +157,61 @@ the room as a subtitle. Viewers see subtitles stop for five minutes.
 - The actual cure is not listing a language the streamer does not speak: prefer
   `alt_langs: []` for Japanese-only streamers. Note `alt_langs` is read when the
   pipeline starts — a config hot reload does not reach a running stream.
+
+## STT backup: Apple on-device recognizer (2026-11-30)
+
+Google is the only primary. `stt.fallback` adds a **backup** that is used only while Google
+is down: Apple's on-device SpeechAnalyzer (`SpeechTranscriber`) on the Mac mini, served by
+`tools/apple-stt-server` (WebSocket, `ws://192.168.1.211:8790/v1/stream`, shared secret; see its
+README). **Off unless `enabled: true`.** Read when a pipeline starts (like `alt_langs`).
+
+```yaml
+stt:
+    provider: google
+    credentials: google-credentials.json
+    fallback:
+        enabled: true
+        provider: apple
+        url: ws://192.168.1.211:8790/v1/stream
+        secret_file: apple-stt-secret      # relative to the config; root 0600 on the NAS
+        # engine: transcriber   fail_threshold: 3   fail_window_sec: 60   probe_interval_sec: 60
+        # recover_after: 2   backup_cooldown_sec: 120   segment_sec: 300   (defaults)
+```
+
+Switching (`internal/agent/stt_loop.go`, policy in `internal/stt/failover.go`):
+- To the backup only after **3 consecutive failed Google streams**, or Google failing for
+  **≥ 60 s** with ≥ 2 failures. 305 s rotations, language-lock rebuilds and a stream that ran
+  > 1 min count as healthy; failures while every output is paused / `Audio Timeout` don't count.
+  Logged WARN `Google STT unavailable, switching to backup recognizer`.
+- While on the backup a prober opens a real Google stream with 0.5 s of silence every 60 s;
+  **2 good probes in a row** end the backup stream gracefully (finals flushed) and Google
+  resumes: WARN `Google STT recovered, switching back from backup recognizer`.
+- Backup unreachable (Mac mini off/rebooting, wrong secret …): ERROR `backup STT failed, going
+  back to retrying Google`; the loop retries Google exactly as without a backup and leaves the
+  backup alone for 120 s. The pipeline never stops because of the backup.
+- Backup results: one language only (the streamer's `source_lang`; no `alt_langs`, so no
+  language lock), confidence 0, lowercase language code like Google (`ja-jp`). Backup streams
+  are cut every 5 min and after 60 s without audio (paused) — both reconnect at once.
+
+Quality (measured 2026-11-30 on 向日葵 5th-anniversary 3D Live replay, ja-JP, real-time pace,
+same audio to both at once; "divergence" = CER of Apple against Google, Google is not ground truth):
+
+| sample (3 min) | Apple transcriber vs Google | Apple dictation vs Google |
+|---|---|---|
+| talk 1 / talk 2 | 17 % / 15 % | 28 % / 28 % |
+| superchat name reading | 28 % (names garbled, as are Google's) | 32 % |
+| singing (2 min) | 37 % | 68 % |
+| noisy clip, child voice | both nonsense; Apple emits ~2× more text | — |
+
+Final latency (speech end → final) p50 Google 0.75 s, transcriber 0.6–0.8 s; sentence length
+p50 Google 9 s, transcriber 11–12 s. Talk translates to readable Chinese; names and noisy
+segments are worse than Google, and on noise Apple produces more confident junk. Dictation
+(default preset) held a final for 60–150 s and is less accurate — use `transcriber`; `fast=1`
+(set by LiveSub) is required. Cost on the Mac: ≈ 3–4 % of one core and ≈ 50–75 MB per stream
+(system XPC `localspeechrecognition`), nothing while idle besides the node front (~50 MB).
+
+Rehearse without Bilibili: `sttbench drill` (cmd/sttbench) runs the real loop on a file with
+Google pointed at a refused endpoint for the first N seconds; `sttbench bench` compares providers.
 
 ## Translation model selection (measured 2026-07-26, historical)
 

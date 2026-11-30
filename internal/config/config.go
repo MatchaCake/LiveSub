@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"gopkg.in/yaml.v3"
 )
@@ -29,6 +30,56 @@ type StreamerConfig struct {
 type STTConfig struct {
 	Provider    string `yaml:"provider" json:"provider"`
 	Credentials string `yaml:"credentials" json:"credentials"`
+	// Fallback is the backup recognizer used while Google is unavailable
+	// (internal/stt Failover). Off unless fallback.enabled is true. Read when a
+	// pipeline starts, like alt_langs: hot reload does not reach a running stream.
+	Fallback STTFallbackConfig `yaml:"fallback,omitempty" json:"-"`
+}
+
+// STTFallbackConfig configures the backup speech recognizer. Only provider
+// "apple" exists: the livesub-apple-stt service on the Mac mini
+// (tools/apple-stt-server).
+type STTFallbackConfig struct {
+	Enabled    bool   `yaml:"enabled,omitempty"`
+	Provider   string `yaml:"provider,omitempty"`    // "apple"
+	URL        string `yaml:"url,omitempty"`         // ws://192.168.1.211:8790/v1/stream
+	Secret     string `yaml:"secret,omitempty"`      // shared secret (or secret_file)
+	SecretFile string `yaml:"secret_file,omitempty"` // relative to the config file
+	Engine     string `yaml:"engine,omitempty"`      // "transcriber" (default) | "dictation"
+	// SlowFinals turns off fast/frequent finalization (only for testing: the
+	// dictation engine then holds a final for a minute or more).
+	SlowFinals bool `yaml:"slow_finals,omitempty"`
+
+	FailThreshold     int `yaml:"fail_threshold,omitempty"`      // consecutive Google failures (default 3)
+	FailWindowSec     int `yaml:"fail_window_sec,omitempty"`     // or failing this long (default 60)
+	ProbeIntervalSec  int `yaml:"probe_interval_sec,omitempty"`  // probe Google while on backup (default 60)
+	RecoverAfter      int `yaml:"recover_after,omitempty"`       // good probes to switch back (default 2)
+	BackupCooldownSec int `yaml:"backup_cooldown_sec,omitempty"` // after backup failure (default 120)
+	SegmentSec        int `yaml:"segment_sec,omitempty"`         // backup stream length (default 300)
+}
+
+// Active reports whether a usable fallback is configured.
+func (f STTFallbackConfig) Active() bool {
+	return f.Enabled && (f.Provider == "" || f.Provider == "apple") && f.URL != "" && (f.Secret != "" || f.SecretFile != "")
+}
+
+// ResolveSecret returns the shared secret (inline secret, else secret_file).
+func (f STTFallbackConfig) ResolveSecret() (string, error) {
+	if f.Secret != "" {
+		return f.Secret, nil
+	}
+	if f.SecretFile == "" {
+		return "", fmt.Errorf("stt.fallback: no secret or secret_file")
+	}
+	b, err := os.ReadFile(f.SecretFile)
+	if err != nil {
+		return "", fmt.Errorf("stt.fallback: read secret_file: %w", err)
+	}
+	s := strings.TrimSpace(string(b))
+	if s == "" {
+		return "", fmt.Errorf("stt.fallback: secret_file is empty")
+	}
+	return s, nil
 }
 
 type TranslationConfig struct {
@@ -44,8 +95,8 @@ type OutputConfig struct {
 	Name       string   `yaml:"name" json:"name"`
 	Platform   string   `yaml:"platform" json:"platform"`
 	TargetLang string   `yaml:"target_lang" json:"target_lang"`
-	Account    string   `yaml:"account" json:"account"`       // single account (backward compat)
-	Accounts   []string `yaml:"accounts" json:"accounts"`     // account pool for round-robin
+	Account    string   `yaml:"account" json:"account"`   // single account (backward compat)
+	Accounts   []string `yaml:"accounts" json:"accounts"` // account pool for round-robin
 	RoomID     int64    `yaml:"room_id" json:"room_id"`
 	Prefix     string   `yaml:"prefix" json:"prefix"`
 	Suffix     string   `yaml:"suffix" json:"suffix"`
@@ -124,6 +175,10 @@ func Load(path string) (*Config, error) {
 	if cfg.STT.Credentials != "" && !filepath.IsAbs(cfg.STT.Credentials) {
 		configDir := filepath.Dir(path)
 		cfg.STT.Credentials = filepath.Join(configDir, cfg.STT.Credentials)
+	}
+
+	if f := cfg.STT.Fallback.SecretFile; f != "" && !filepath.IsAbs(f) {
+		cfg.STT.Fallback.SecretFile = filepath.Join(filepath.Dir(path), f)
 	}
 
 	// Set GOOGLE_APPLICATION_CREDENTIALS if not already set

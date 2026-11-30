@@ -337,6 +337,12 @@ Type these into the Bilibili live chat:
 - Check that the Bilibili account status is **Valid**
 - Newly added outputs start paused — resume them manually
 
+#### Subtitles suddenly less accurate / names not recognized
+
+- When Google speech recognition fails, LiveSub switches to a backup recognizer (Apple's on-device recognition on the Mac mini) and switches back when Google recovers — nothing to do
+- The backup only recognizes the streamer's main language; normal talk is readable, but names, superchat name reading, singing and noisy scenes are worse than Google
+- The backup is off by default and enabled by the admin in the config; when the Mac mini is off there is no backup and subtitles wait for Google as before
+
 #### Danmaku text is cut off
 
 - Danmaku has a character limit (default 20, UL20+ accounts can use 30)

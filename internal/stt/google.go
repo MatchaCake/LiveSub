@@ -12,6 +12,7 @@ import (
 
 	speech "cloud.google.com/go/speech/apiv1"
 	speechpb "cloud.google.com/go/speech/apiv1/speechpb"
+	"google.golang.org/api/option"
 )
 
 // GoogleSTT performs streaming speech-to-text using Google Cloud Speech API.
@@ -99,8 +100,8 @@ func unproductive(text string) bool {
 	return true
 }
 
-func NewGoogleSTT(ctx context.Context, language string, altLangs []string) (*GoogleSTT, error) {
-	client, err := speech.NewClient(ctx)
+func NewGoogleSTT(ctx context.Context, language string, altLangs []string, opts ...option.ClientOption) (*GoogleSTT, error) {
+	client, err := speech.NewClient(ctx, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("create speech client: %w", err)
 	}
@@ -118,6 +119,9 @@ type StreamResult struct {
 	IsFinal    bool
 	Language   string  // detected language code (e.g. "ja-jp", "en-us", "zh-cn")
 	Confidence float32 // 0.0-1.0, from STT engine
+	// End is where the result ends in the audio, measured from the start of the
+	// stream (Google: result_end_time; Apple: audio time range). 0 if unknown.
+	End time.Duration
 }
 
 // Stream starts a streaming recognition session.
@@ -254,6 +258,7 @@ func receive(ctx context.Context, recv func() (*speechpb.StreamingRecognizeRespo
 					IsFinal:    result.IsFinal,
 					Language:   result.GetLanguageCode(),
 					Confidence: alt.Confidence,
+					End:        result.GetResultEndTime().AsDuration(),
 				}
 
 				if sr.IsFinal {

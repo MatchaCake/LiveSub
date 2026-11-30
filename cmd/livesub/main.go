@@ -590,6 +590,15 @@ func run(cfgPath string) error {
 
 					// Create and run agent
 					a := agent.New(sc, translator, ctrl)
+					if fb := hotCfg.Get().STT.Fallback; fb.Active() {
+						if secret, err := fb.ResolveSecret(); err != nil {
+							slog.Error("STT backup disabled: cannot read its secret", "name", sc.Name, "err", err)
+						} else {
+							a.WithFallback(fb, secret)
+						}
+					} else if fb.Enabled {
+						slog.Error("STT backup enabled but incomplete (needs provider apple, url, secret or secret_file); running Google only", "name", sc.Name)
+					}
 					if err := a.Run(streamCtx); err != nil {
 						slog.Error("stream ended", "name", sc.Name, "err", err)
 					}

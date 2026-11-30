@@ -2,7 +2,6 @@ package agent
 
 import (
 	"context"
-	"errors"
 	"io"
 	"log/slog"
 	"strings"
@@ -14,6 +13,7 @@ import (
 	"github.com/christian-lee/livesub/internal/controller"
 	"github.com/christian-lee/livesub/internal/stt"
 	"github.com/christian-lee/livesub/internal/translate"
+	"google.golang.org/api/option"
 )
 
 // Agent captures audio from a stream, runs STT, and fans out
@@ -22,15 +22,83 @@ type Agent struct {
 	streamer   config.StreamerConfig
 	translator *translate.GeminiTranslator
 	ctrl       *controller.Controller
+
+	// Backup speech recognizer (nil = Google only, the default).
+	backup   *stt.AppleSTT
+	failover *stt.Failover
+	// probeGoogle is stt.ProbeGoogle; replaced in tests.
+	probeGoogle func(ctx context.Context) error
+	// newGoogle builds the primary recognizer; replaced in tests.
+	newGoogle func(ctx context.Context) (googleRecognizer, error)
+	// minBackoff is the first STT reconnect backoff (0 = 1s); shortened in tests.
+	minBackoff time.Duration
+}
+
+// googleRecognizer is the part of *stt.GoogleSTT the pipeline uses.
+type googleRecognizer interface {
+	Stream(ctx context.Context, audio io.Reader, results chan<- stt.StreamResult) error
+	SetLockThreshold(n int)
+	Close() error
 }
 
 // New creates a new Agent for a specific streamer.
 func New(streamer config.StreamerConfig, translator *translate.GeminiTranslator, ctrl *controller.Controller) *Agent {
-	return &Agent{
+	a := &Agent{
 		streamer:   streamer,
 		translator: translator,
 		ctrl:       ctrl,
 	}
+	a.SetGoogleOptions(nil)
+	return a
+}
+
+// SetGoogleOptions sets extra Google client options for every stream and probe
+// built after the call (sttbench drill: an unreachable endpoint simulates an
+// outage). opts is called each time; nil means none.
+func (a *Agent) SetGoogleOptions(opts func() []option.ClientOption) {
+	if opts == nil {
+		opts = func() []option.ClientOption { return nil }
+	}
+	sc := a.streamer
+	a.newGoogle = func(ctx context.Context) (googleRecognizer, error) {
+		return stt.NewGoogleSTT(ctx, sc.SourceLang, sc.AltLangs, opts()...)
+	}
+	a.probeGoogle = func(ctx context.Context) error {
+		return stt.ProbeGoogle(ctx, sc.SourceLang, sc.AltLangs, 15*time.Second, opts()...)
+	}
+}
+
+// RunSTT runs only the speech-recognition loop of the pipeline on audio until
+// audio EOF or ctx is done (sttbench drill). Results go to results.
+func (a *Agent) RunSTT(ctx context.Context, audio io.Reader, results chan<- stt.StreamResult) {
+	a.runSTT(ctx, audio, results)
+}
+
+// WithFallback enables the backup recognizer described by fb (no-op unless
+// fb.Active()). secret is the resolved shared secret.
+func (a *Agent) WithFallback(fb config.STTFallbackConfig, secret string) *Agent {
+	if !fb.Active() || secret == "" {
+		return a
+	}
+	sec := func(n int) time.Duration { return time.Duration(n) * time.Second }
+	a.backup = &stt.AppleSTT{
+		URL:      fb.URL,
+		Secret:   secret,
+		Language: a.streamer.SourceLang,
+		Engine:   fb.Engine,
+		Fast:     !fb.SlowFinals,
+		Segment:  sec(fb.SegmentSec),
+	}
+	a.failover = stt.NewFailover(stt.FailoverPolicy{
+		FailThreshold:  fb.FailThreshold,
+		FailWindow:     sec(fb.FailWindowSec),
+		ProbeInterval:  sec(fb.ProbeIntervalSec),
+		RecoverAfter:   fb.RecoverAfter,
+		BackupCooldown: sec(fb.BackupCooldownSec),
+	})
+	slog.Info("STT backup configured", "name", a.streamer.Name, "provider", "apple", "url", fb.URL,
+		"engine", fb.Engine, "lang", a.streamer.SourceLang)
+	return a
 }
 
 // Run starts the Agent pipeline: stream capture → STT → translate → controller.
@@ -92,15 +160,7 @@ func (a *Agent) runPipeline(ctx context.Context) error {
 	}
 	defer audioReader.Close()
 
-	// 3. STT client
-	sttClient, err := stt.NewGoogleSTT(ctx, sc.SourceLang, sc.AltLangs)
-	if err != nil {
-		return err
-	}
-	// NOTE: no `defer sttClient.Close()` here — that would bind the receiver to
-	// the FIRST client only, while the reconnect goroutine below replaces it on
-	// every 305s rotation (leaking the final client). The goroutine owns the
-	// client and closes whichever instance is current when it exits.
+	// 3. STT: the goroutine below owns the recognizer clients (see runSTT).
 
 	// Pipeline: STT → Translate fan-out → Controller
 	pauseReader := &pausableReader{inner: audioReader, isPaused: func() bool {
@@ -109,73 +169,12 @@ func (a *Agent) runPipeline(ctx context.Context) error {
 
 	resultsCh := make(chan stt.StreamResult, 50)
 
-	// STT reader goroutine with reconnect on 305s timeout.
-	// Returns (closing resultsCh) when audio EOF is hit — caller restarts pipeline.
+	// STT goroutine: Google with reconnects (and the backup recognizer when
+	// Google is down, if configured). Closes resultsCh when audio hits EOF —
+	// the caller then restarts the whole pipeline.
 	go func() {
 		defer close(resultsCh)
-		defer func() { sttClient.Close() }() // closes the CURRENT client, not the first
-		sttBackoff := time.Second
-		const maxSTTBackoff = 30 * time.Second
-		// Paces the language-lock watchdog over this pipeline's streams.
-		var lockGuard stt.LockGuard
-
-		for {
-			if ctx.Err() != nil {
-				return
-			}
-			streamStart := time.Now()
-			sttClient.SetLockThreshold(lockGuard.Threshold())
-			err := sttClient.Stream(ctx, pauseReader, resultsCh)
-			if ctx.Err() != nil {
-				return
-			}
-			lockGuard.Observe(err)
-
-			if err == nil {
-				// Stream returned nil = audio reader EOF → ffmpeg died.
-				// Signal caller to restart the whole pipeline.
-				slog.Warn("STT stream returned nil (audio EOF), ending pipeline", "name", sc.Name)
-				return
-			}
-
-			// A stream that ran for a while was healthy — don't punish the next
-			// reconnect for long-past failures.
-			if time.Since(streamStart) > time.Minute {
-				sttBackoff = time.Second
-			}
-
-			if isSTTRotation(err) {
-				// Google STT enforces a ~305s max stream duration; hitting it is
-				// normal operation, not a failure. Reconnect immediately so
-				// subtitles don't go dark during the wait.
-				slog.Info("STT stream rotated (max duration), reconnecting immediately", "name", sc.Name)
-			} else if errors.Is(err, stt.ErrLanguageLock) {
-				// Google decided this stream was in an alternative language and
-				// it was producing only empty results: a new stream re-detects
-				// the language on fresh audio. No backoff sleep — LockGuard asks
-				// for more evidence each time and gives up after a few in a row.
-				slog.Warn("STT stream was language-locked, reconnecting immediately", "name", sc.Name,
-					"after", time.Since(streamStart).Round(time.Second), "consecutive", lockGuard.Streak())
-			} else {
-				// Real STT error — back off before reconnecting.
-				slog.Warn("STT stream ended, reconnecting...", "name", sc.Name, "err", err, "backoff", sttBackoff)
-				select {
-				case <-time.After(sttBackoff):
-				case <-ctx.Done():
-					return
-				}
-				sttBackoff = min(sttBackoff*2, maxSTTBackoff)
-			}
-			newClient, err := stt.NewGoogleSTT(ctx, sc.SourceLang, sc.AltLangs)
-			if err != nil {
-				slog.Error("STT reconnect failed", "err", err)
-				return
-			}
-			if err := sttClient.Close(); err != nil {
-				slog.Warn("close old STT client", "err", err)
-			}
-			sttClient = newClient
-		}
+		a.runSTT(ctx, pauseReader, resultsCh)
 	}()
 
 	// Dispatch STT results to translation pool
