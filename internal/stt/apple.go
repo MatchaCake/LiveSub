@@ -47,6 +47,9 @@ var (
 	ErrBackupStopped = errors.New("stt: backup stream stopped")
 )
 
+// doneTimeout bounds the wait for "done" after we sent "end".
+var doneTimeout = 15 * time.Second
+
 // SetStop arms a channel that ends the next Stream gracefully when closed.
 func (a *AppleSTT) SetStop(ch <-chan struct{}) { a.stop = ch }
 
@@ -114,6 +117,7 @@ func (a *AppleSTT) Stream(ctx context.Context, audioReader io.Reader, results ch
 	defer conn.Close()
 
 	lang := strings.ToLower(a.Language)
+	stop := a.stop // the sender goroutine may outlive this call: never read the field from it
 
 	// Wait for "ready" (model loaded) before sending audio.
 	_ = conn.SetReadDeadline(time.Now().Add(dialTimeout + 10*time.Second))
@@ -155,6 +159,10 @@ func (a *AppleSTT) Stream(ctx context.Context, audioReader io.Reader, results ch
 		buf := make([]byte, 3200)
 		finish := func(why error) {
 			err := write(websocket.TextMessage, []byte(`{"type":"end"}`))
+			// The server answers "end" with its last finals and "done" within a
+			// second or two; a server that keeps answering pings but never says
+			// done must not hold the pipeline (e.g. keep it off a recovered Google).
+			time.AfterFunc(doneTimeout, func() { conn.Close() })
 			sendDone <- sendEnd{why: why, err: err}
 		}
 		for {
@@ -162,7 +170,7 @@ func (a *AppleSTT) Stream(ctx context.Context, audioReader io.Reader, results ch
 			case <-sctx.Done():
 				sendDone <- sendEnd{why: sctx.Err()}
 				return
-			case <-a.stop:
+			case <-stop:
 				finish(ErrBackupStopped)
 				return
 			default:
@@ -227,6 +235,18 @@ func (a *AppleSTT) Stream(ctx context.Context, audioReader io.Reader, results ch
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
+			if ended == nil {
+				select {
+				case e := <-sendDone:
+					ended = &e
+				default:
+				}
+			}
+			if ended != nil && ended.err == nil {
+				// We had already ended the stream (segment / stop) and the
+				// server never said done: still a normal end, not a failure.
+				return cut(ended.why)
+			}
 			return cut(fmt.Errorf("apple stt recv: %w", err))
 		}
 		switch m.Type {
@@ -250,7 +270,7 @@ func (a *AppleSTT) Stream(ctx context.Context, audioReader io.Reader, results ch
 			if ended == nil || m.Reason == "idle" || m.Reason == "max_duration" {
 				return ErrBackupRotation
 			}
-			if ended.err != nil {
+			if ended.err != nil && ended.why == nil {
 				return fmt.Errorf("apple stt send: %w", ended.err)
 			}
 			return ended.why // nil (audio EOF), ErrBackupRotation or ErrBackupStopped

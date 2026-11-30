@@ -91,6 +91,7 @@ func (a *Agent) WithFallback(fb config.STTFallbackConfig, secret string) *Agent 
 	}
 	a.failover = stt.NewFailover(stt.FailoverPolicy{
 		FailThreshold:  fb.FailThreshold,
+		FailMin:        sec(fb.FailMinSec),
 		FailWindow:     sec(fb.FailWindowSec),
 		ProbeInterval:  sec(fb.ProbeIntervalSec),
 		RecoverAfter:   fb.RecoverAfter,

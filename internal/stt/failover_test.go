@@ -23,8 +23,13 @@ func TestFailoverThreshold(t *testing.T) {
 		t.Fatal("2 quick failures must not switch (threshold 3)")
 	}
 	f.GoogleFailed()
+	if f.ShouldUseBackup() {
+		t.Fatal("3 failures within a second (a burst of fast errors) must not switch yet")
+	}
+	c.add(20 * time.Second)
+	f.GoogleFailed()
 	if !f.ShouldUseBackup() {
-		t.Fatal("3 consecutive failures must switch")
+		t.Fatal("consecutive failures lasting 20 s must switch")
 	}
 }
 
@@ -63,6 +68,7 @@ func TestFailoverBackupCooldownAndRecovery(t *testing.T) {
 	f := newTestFailover(c)
 	for range 3 {
 		f.GoogleFailed()
+		c.add(10 * time.Second)
 	}
 	f.EnterBackup()
 	f.BackupFailed()

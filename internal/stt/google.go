@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -37,6 +38,16 @@ type GoogleSTT struct {
 // Viewers see subtitles freeze for five minutes (2026-11-11 22:07 and 22:22).
 // Ending the stream makes Google detect the language again on fresh audio.
 var ErrLanguageLock = errors.New("stt: stream locked onto an alternative language")
+
+// ErrGoogleStalled: Google could not be reached (stream did not open within
+// openTimeout) or the connection died silently (an audio Send blocked for
+// sendStallTimeout). Counted as a failure by the failover policy.
+var ErrGoogleStalled = errors.New("stt: Google not responding")
+
+const (
+	openTimeout      = 15 * time.Second
+	sendStallTimeout = 20 * time.Second
+)
 
 // maxLockRebuilds bounds consecutive watchdog rebuilds. After that many
 // streams in a row ended by the watchdog, the next one is left alone until its
@@ -134,10 +145,33 @@ func (s *GoogleSTT) Stream(ctx context.Context, audioReader io.Reader, results c
 	sctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	stream, err := s.client.StreamingRecognize(sctx)
-	if err != nil {
-		return fmt.Errorf("start streaming: %w", err)
+	// The client library waits for a connection instead of failing: with Google
+	// unreachable (DNS, TCP refused, blackholed) StreamingRecognize blocks for
+	// its default 5000 s timeout, the pipeline neither logs nor reconnects, and
+	// no failover can happen (found in the 2026-11-30 failover drill).
+	type opened struct {
+		stream speechpb.Speech_StreamingRecognizeClient
+		err    error
 	}
+	openc := make(chan opened, 1)
+	go func() {
+		st, err := s.client.StreamingRecognize(sctx)
+		openc <- opened{st, err}
+	}()
+	var stream speechpb.Speech_StreamingRecognizeClient
+	select {
+	case o := <-openc:
+		if o.err != nil {
+			return fmt.Errorf("start streaming: %w", o.err)
+		}
+		stream = o.stream
+	case <-time.After(openTimeout):
+		cancel()
+		return fmt.Errorf("start streaming: %w", ErrGoogleStalled)
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	var stalled atomic.Bool
 
 	// Send config first
 	if err := stream.Send(&speechpb.StreamingRecognizeRequest{
@@ -170,11 +204,17 @@ func (s *GoogleSTT) Stream(ctx context.Context, audioReader io.Reader, results c
 				return
 			}
 			if n > 0 {
-				if err := stream.Send(&speechpb.StreamingRecognizeRequest{
+				// A Send that blocks means HTTP/2 flow control is full: the
+				// connection died silently (audio flows at 32 KB/s, a live
+				// connection drains it at once). End the stream.
+				t := time.AfterFunc(sendStallTimeout, func() { stalled.Store(true); cancel() })
+				err := stream.Send(&speechpb.StreamingRecognizeRequest{
 					StreamingRequest: &speechpb.StreamingRecognizeRequest_AudioContent{
 						AudioContent: buf[:n],
 					},
-				}); err != nil {
+				})
+				t.Stop()
+				if err != nil {
 					// io.EOF from Send means the server already ended the
 					// stream — which it does every ~305s (max stream duration).
 					// The real status comes from Recv below; logging this at
@@ -194,7 +234,11 @@ func (s *GoogleSTT) Stream(ctx context.Context, audioReader io.Reader, results c
 	if len(s.altLangs) > 0 {
 		w = lockWatch{primary: langBase(s.language), after: s.lockAfter}
 	}
-	return receive(ctx, stream.Recv, results, strings.ToLower(s.language), w)
+	err := receive(ctx, stream.Recv, results, strings.ToLower(s.language), w)
+	if stalled.Load() && ctx.Err() == nil {
+		return fmt.Errorf("stream: %w", ErrGoogleStalled)
+	}
+	return err
 }
 
 // receive forwards recognition results until the stream ends. io.EOF (audio

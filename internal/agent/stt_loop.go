@@ -35,6 +35,8 @@ func (a *Agent) runSTT(ctx context.Context, audio io.Reader, resultsCh chan<- st
 	const maxSTTBackoff = 30 * time.Second
 	// Paces the language-lock watchdog over this pipeline's streams.
 	var lockGuard stt.LockGuard
+	// Single reader of the audio; every stream gets its own view (see audioPump).
+	pump := newAudioPump(ctx, audio)
 
 	wait := func() bool {
 		select {
@@ -55,7 +57,7 @@ func (a *Agent) runSTT(ctx context.Context, audio io.Reader, resultsCh chan<- st
 				client.Close()
 				client = nil
 			}
-			if eof := a.runBackup(ctx, audio, resultsCh); eof || ctx.Err() != nil {
+			if eof := a.runBackup(ctx, pump, resultsCh); eof || ctx.Err() != nil {
 				return
 			}
 			sttBackoff = minBackoff
@@ -82,7 +84,9 @@ func (a *Agent) runSTT(ctx context.Context, audio io.Reader, resultsCh chan<- st
 
 		streamStart := time.Now()
 		client.SetLockThreshold(lockGuard.Threshold())
-		err := client.Stream(ctx, audio, resultsCh)
+		view := pump.reader()
+		err := client.Stream(ctx, view, resultsCh)
+		view.close()
 		if ctx.Err() != nil {
 			return
 		}
@@ -147,7 +151,7 @@ func (a *Agent) runSTT(ctx context.Context, audio io.Reader, resultsCh chan<- st
 
 // runBackup runs backup streams until Google has recovered (false), the backup
 // failed (false; the caller retries Google), or audio EOF / shutdown (true).
-func (a *Agent) runBackup(ctx context.Context, audio io.Reader, resultsCh chan<- stt.StreamResult) (eof bool) {
+func (a *Agent) runBackup(ctx context.Context, pump *audioPump, resultsCh chan<- stt.StreamResult) (eof bool) {
 	sc := a.streamer
 	f := a.failover
 	f.EnterBackup()
@@ -162,7 +166,9 @@ func (a *Agent) runBackup(ctx context.Context, audio io.Reader, resultsCh chan<-
 
 	started := time.Now()
 	for {
-		err := a.backup.Stream(ctx, audio, resultsCh)
+		view := pump.reader()
+		err := a.backup.Stream(ctx, view, resultsCh)
+		view.close()
 		if ctx.Err() != nil {
 			return true
 		}

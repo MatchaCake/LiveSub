@@ -174,15 +174,23 @@ stt:
         provider: apple
         url: ws://192.168.1.211:8790/v1/stream
         secret_file: apple-stt-secret      # relative to the config; root 0600 on the NAS
-        # engine: transcriber   fail_threshold: 3   fail_window_sec: 60   probe_interval_sec: 60
+        # engine: transcriber   fail_threshold: 3   fail_min_sec: 20   fail_window_sec: 60   probe_interval_sec: 60
         # recover_after: 2   backup_cooldown_sec: 120   segment_sec: 300   (defaults)
 ```
 
 Switching (`internal/agent/stt_loop.go`, policy in `internal/stt/failover.go`):
-- To the backup only after **3 consecutive failed Google streams**, or Google failing for
-  **≥ 60 s** with ≥ 2 failures. 305 s rotations, language-lock rebuilds and a stream that ran
-  > 1 min count as healthy; failures while every output is paused / `Audio Timeout` don't count.
-  Logged WARN `Google STT unavailable, switching to backup recognizer`.
+- To the backup only after **3 consecutive failed Google streams spanning ≥ 20 s** (a burst
+  of fast 429/503s is not an outage), or Google failing for **≥ 60 s** with ≥ 2 failures.
+  305 s rotations, language-lock rebuilds and a stream that ran > 1 min count as healthy;
+  failures while every output is paused / `Audio Timeout` don't count. Logged WARN
+  `Google STT unavailable, switching to backup recognizer`.
+- Google unreachable used to hang silently: the client library waits for a connection
+  (default timeout 5000 s), so `StreamingRecognize` never returned and nothing reconnected.
+  Now a stream that does not open within 15 s, or whose audio `Send` blocks for 20 s (dead
+  connection), ends with `stt.ErrGoogleStalled` ("Google not responding") and counts as a failure.
+- One goroutine (`audioPump`) reads the pipeline audio; each stream reads a view that is closed
+  when the stream ends, so a feeder goroutine that outlives its stream (blocked while paused)
+  can never take audio meant for the next stream.
 - While on the backup a prober opens a real Google stream with 0.5 s of silence every 60 s;
   **2 good probes in a row** end the backup stream gracefully (finals flushed) and Google
   resumes: WARN `Google STT recovered, switching back from backup recognizer`.

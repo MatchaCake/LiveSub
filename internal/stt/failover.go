@@ -19,8 +19,9 @@ import (
 // spread over hours) never switches; only a run of consecutive failures or a
 // Google outage that has lasted a while does.
 type FailoverPolicy struct {
-	FailThreshold  int           // consecutive failed Google streams that switch to the backup (default 3)
-	FailWindow     time.Duration // ... or Google failing continuously for this long, with ≥2 failures (default 60s)
+	FailThreshold  int           // consecutive failed Google streams that switch to the backup (default 3) ...
+	FailMin        time.Duration // ... once the failures have lasted this long (default 20s: a burst of fast errors is not an outage)
+	FailWindow     time.Duration // or Google failing continuously for this long, with ≥2 failures (default 60s)
 	ProbeInterval  time.Duration // while on the backup, probe Google this often (default 60s)
 	RecoverAfter   int           // consecutive good probes that switch back to Google (default 2)
 	BackupCooldown time.Duration // after the backup failed, do not try it again for this long (default 2m)
@@ -29,6 +30,9 @@ type FailoverPolicy struct {
 func (p FailoverPolicy) withDefaults() FailoverPolicy {
 	if p.FailThreshold <= 0 {
 		p.FailThreshold = 3
+	}
+	if p.FailMin <= 0 {
+		p.FailMin = 20 * time.Second
 	}
 	if p.FailWindow <= 0 {
 		p.FailWindow = 60 * time.Second
@@ -97,10 +101,11 @@ func (f *Failover) ShouldUseBackup() bool {
 	if f.failures == 0 || f.now().Before(f.backupDown) {
 		return false
 	}
-	if f.failures >= f.p.FailThreshold {
+	failing := f.now().Sub(f.failingSince)
+	if f.failures >= f.p.FailThreshold && failing >= f.p.FailMin {
 		return true
 	}
-	return f.failures >= 2 && f.now().Sub(f.failingSince) >= f.p.FailWindow
+	return f.failures >= 2 && failing >= f.p.FailWindow
 }
 
 // EnterBackup resets the probe count when a backup period starts.

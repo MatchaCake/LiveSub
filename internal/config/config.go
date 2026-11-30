@@ -50,7 +50,8 @@ type STTFallbackConfig struct {
 	// dictation engine then holds a final for a minute or more).
 	SlowFinals bool `yaml:"slow_finals,omitempty"`
 
-	FailThreshold     int `yaml:"fail_threshold,omitempty"`      // consecutive Google failures (default 3)
+	FailThreshold     int `yaml:"fail_threshold,omitempty"`      // consecutive Google failures (default 3) ...
+	FailMinSec        int `yaml:"fail_min_sec,omitempty"`        // ... lasting at least this long (default 20)
 	FailWindowSec     int `yaml:"fail_window_sec,omitempty"`     // or failing this long (default 60)
 	ProbeIntervalSec  int `yaml:"probe_interval_sec,omitempty"`  // probe Google while on backup (default 60)
 	RecoverAfter      int `yaml:"recover_after,omitempty"`       // good probes to switch back (default 2)

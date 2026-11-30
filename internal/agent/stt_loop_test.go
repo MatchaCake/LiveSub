@@ -80,7 +80,7 @@ func testAgent(appleURL string, googleErr func() error, probeErr func() error) *
 	a.probeGoogle = func(context.Context) error { return probeErr() }
 	a.minBackoff = 10 * time.Millisecond
 	a.backup = &stt.AppleSTT{URL: appleURL, Secret: "s", Language: "ja-JP", Segment: 300 * time.Millisecond, DialTimeout: time.Second}
-	a.failover = stt.NewFailover(stt.FailoverPolicy{ProbeInterval: 50 * time.Millisecond, BackupCooldown: 300 * time.Millisecond})
+	a.failover = stt.NewFailover(stt.FailoverPolicy{FailMin: time.Millisecond, ProbeInterval: 50 * time.Millisecond, BackupCooldown: 300 * time.Millisecond})
 	return a
 }
 
@@ -213,5 +213,38 @@ func TestNoBackupConfigured(t *testing.T) {
 	}
 	if a.WithFallback(config.STTFallbackConfig{Enabled: true, URL: "ws://x"}, "").backup != nil {
 		t.Fatal("fallback without a secret must not configure a backup")
+	}
+}
+
+// A stream's reader that outlived its stream (blocked while paused) must never
+// take audio meant for the next stream.
+func TestAudioPumpStaleViewTakesNothing(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	pr, pw := io.Pipe()
+	p := newAudioPump(ctx, pr)
+
+	stale := p.reader()
+	staleGot := make(chan int, 1)
+	go func() { // blocked in Read like a feeder goroutine during a pause
+		n, _ := stale.Read(make([]byte, 3200))
+		staleGot <- n
+	}()
+	time.Sleep(20 * time.Millisecond)
+	stale.close() // its stream ended
+
+	live := p.reader()
+	go func() { _, _ = pw.Write([]byte("abcd")) }()
+	buf := make([]byte, 3200)
+	n, err := live.Read(buf)
+	if err != nil || string(buf[:n]) != "abcd" {
+		t.Fatalf("live view got %q, %v", buf[:n], err)
+	}
+	if n := <-staleGot; n != 0 {
+		t.Fatalf("stale view took %d bytes", n)
+	}
+	pw.Close()
+	if _, err := live.Read(buf); err != io.EOF {
+		t.Fatalf("after audio EOF: %v", err)
 	}
 }
