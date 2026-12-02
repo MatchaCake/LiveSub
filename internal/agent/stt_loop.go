@@ -62,7 +62,33 @@ func (a *Agent) tiers() []*sttTier {
 func (a *Agent) runSTT(ctx context.Context, audio io.Reader, resultsCh chan<- stt.StreamResult) {
 	// Single reader of the audio; every stream gets its own view (see audioPump).
 	pump := newAudioPump(ctx, audio)
-	a.runTiers(ctx, pump, resultsCh, a.tiers(), nil)
+	tiers := a.tiers()
+	a.precheck(ctx, tiers)
+	a.runTiers(ctx, pump, resultsCh, tiers, nil)
+}
+
+// precheck asks the free balance endpoint before the first DeepSeek stream of a
+// pipeline. Without it an empty balance (or a refused key) is only noticed when
+// the first segment comes back refused — and that segment, up to max_segment_sec
+// of speech, is lost. A failed or slow check changes nothing.
+func (a *Agent) precheck(ctx context.Context, tiers []*sttTier) {
+	t := tiers[0]
+	if t.balanceOK == nil || t.failover == nil || (len(tiers) < 2 && a.backup == nil) || t.failover.Down() != stt.DownNone {
+		return
+	}
+	cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	ok, err := t.balanceOK(cctx)
+	switch {
+	case err == nil && !ok:
+		t.failover.MarkDown(stt.DownBalance)
+	case stt.IsAuthRefused(err):
+		t.failover.MarkDown(stt.DownAuth)
+	default:
+		return
+	}
+	slog.Warn("STT precheck: DeepSeek unusable, starting on the next recognizer", "name", a.streamer.Name,
+		"reason", downReason(t.failover, err), "err", err)
 }
 
 // runTiers runs tiers[0] (falling to tiers[1:] / the backup while it is down)

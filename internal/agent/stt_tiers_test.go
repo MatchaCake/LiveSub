@@ -38,7 +38,7 @@ func noErr() error { return nil }
 
 func wsURL(httpURL string) string { return "ws" + strings.TrimPrefix(httpURL, "http") }
 
-// No balance (402): the very first refusal moves to Google at once (no failure
+// No balance (402) mid-stream: the very first refusal moves to Google at once (no failure
 // run to wait for); while the balance is empty only the free balance check is
 // made — no billed probe, no stream of 402s; after the top-up DeepSeek is back
 // on the first good probe.
@@ -57,7 +57,11 @@ func TestDeepSeekNoBalanceGoesToGoogleThenBack(t *testing.T) {
 	})
 	defer ds.Close()
 	a := tierAgent(ds.URL, "", noErr, noErr)
-	a.balanceOK = func(context.Context) (bool, error) { balanceCalls.Add(1); return !noBalance.Load(), nil }
+	// The precheck at stream start still sees money (the balance runs out
+	// while the stream is running); later checks tell the truth.
+	a.balanceOK = func(context.Context) (bool, error) {
+		return balanceCalls.Add(1) == 1 || !noBalance.Load(), nil
+	}
 
 	start := time.Now()
 	var firstGoogle time.Duration
@@ -84,8 +88,8 @@ func TestDeepSeekNoBalanceGoesToGoogleThenBack(t *testing.T) {
 	if asrWhileDown != 1 {
 		t.Fatalf("ASR calls while out of balance = %d, want 1 (the refused segment only)", asrWhileDown)
 	}
-	if n := balanceCalls.Load(); n < 2 {
-		t.Fatalf("balance checks = %d, want ≥ 2", n)
+	if n := balanceCalls.Load(); n < 3 {
+		t.Fatalf("balance checks = %d, want ≥ 3 (precheck + probes)", n)
 	}
 	if a.failover.Down() != stt.DownNone {
 		t.Fatalf("still marked down: %q", a.failover.Down())
@@ -293,5 +297,28 @@ func TestGooglePrimaryHasNoSecondary(t *testing.T) {
 	a.UseDeepSeek(config.STTDeepSeekConfig{}, "k").WithGoogleSecondary(nil)
 	if ts := a.tiers(); len(ts) != 2 || ts[0].name != "deepseek" || ts[1].name != "google" {
 		t.Fatalf("tiers = %v", ts)
+	}
+}
+
+// An empty balance known at stream start (free balance check) switches before
+// any audio is spent on DeepSeek: no ASR request at all, no segment lost.
+func TestPrecheckEmptyBalanceStartsOnGoogle(t *testing.T) {
+	var asrCalls atomic.Int32
+	ds := fakeDeepSeek(func(w http.ResponseWriter) bool { asrCalls.Add(1); return false })
+	defer ds.Close()
+	a := tierAgent(ds.URL, "", noErr, noErr)
+	a.failoverPolicy.BalanceProbeInterval = time.Hour
+	a.balanceOK = func(context.Context) (bool, error) { return false, nil }
+	if got := runAudio(t, a, newSpeechLoop(), func(s string) bool { return s == "google" }); got != "google" {
+		t.Fatalf("finals = %q", got)
+	}
+	if n := asrCalls.Load(); n != 0 {
+		t.Fatalf("%d ASR requests with an empty balance", n)
+	}
+	// A failing balance check changes nothing: DeepSeek is used.
+	b := tierAgent(ds.URL, "", noErr, noErr)
+	b.balanceOK = func(context.Context) (bool, error) { return false, errors.New("timeout") }
+	if got := runAudio(t, b, newSpeechLoop(), func(s string) bool { return s == "deepseek" }); got != "deepseek" {
+		t.Fatalf("finals = %q", got)
 	}
 }

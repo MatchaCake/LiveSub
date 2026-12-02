@@ -5,6 +5,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	neturl "net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -118,10 +119,18 @@ func (a *Agent) UseDeepSeek(dc config.STTDeepSeekConfig, key string) *Agent {
 		return stt.ProbeDeepSeek(ctx, mk())
 	}
 	a.failoverPolicy.BalanceProbeInterval = sec(dc.BalanceProbeSec)
+	balanceURL := dc.BalanceURL
+	if balanceURL == "" && dc.URL != "" {
+		// A custom ASR endpoint (proxy, test server): ask the same host.
+		if u, err := neturl.Parse(dc.URL); err == nil {
+			u.Path, u.RawQuery = "/user/balance", ""
+			balanceURL = u.String()
+		}
+	}
 	a.balanceOK = func(ctx context.Context) (bool, error) {
 		ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
-		b, err := stt.GetDeepSeekBalance(ctx, deepSeekHTTP, dc.BalanceURL, key)
+		b, err := stt.GetDeepSeekBalance(ctx, deepSeekHTTP, balanceURL, key)
 		return b.Available, err
 	}
 	url := dc.URL

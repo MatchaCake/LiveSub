@@ -247,6 +247,10 @@ is not `false`; Apple when `stt.fallback` is active. With `provider: google` (or
 google) it is **Google → Apple**, exactly as before. Code: `internal/agent/stt_loop.go` (`runTiers`:
 each tier is the old reconnect loop; while a tier is down the tier below runs and the tier is probed).
 
+- **At stream start** (each pipeline) the free balance endpoint is asked first (3 s timeout): balance
+  used up / key refused → the stream starts on Google right away, no audio spent on a refused
+  segment (WARN `STT precheck: DeepSeek unusable, starting on the next recognizer`). A failed check
+  changes nothing. Running out *mid-stream* costs the one refused segment (usually 2–6 s, ≤ 15 s).
 - **Leaving DeepSeek:** no balance (402) or key refused (401/403) → at once; otherwise the usual run
   (3 failed streams spanning ≥ 20 s, or failing for ≥ 60 s with ≥ 2 failures). **Leaving Google**
   (when it is standing in): the same rule → Apple. Apple failing → back to retrying the tier above
