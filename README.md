@@ -1,6 +1,6 @@
 # LiveSub
 
-Real-time live stream translator — captures audio, transcribes with Google STT, translates with Gemini, and sends translated danmaku to Bilibili.
+Real-time live stream translator — captures audio, transcribes with DeepSeek ASR or Google STT (Apple on-device backup), translates with Gemini, and sends translated danmaku to Bilibili.
 
 📖 [User Manual / 使用手册 / ユーザーマニュアル](docs/MANUAL.md)
 
@@ -9,7 +9,7 @@ Real-time live stream translator — captures audio, transcribes with Google STT
 - **Multi-stream** — Translate N live rooms simultaneously with shared worker pool
 - **Multi-output** — Per-streamer outputs: different languages, rooms, bots, prefix/suffix per output
 - **Live detection** — Auto-starts/stops translation when streamers go live (30s polling)
-- **Real-time STT** — Google Cloud Speech-to-Text streaming with auto-reconnect & exponential backoff
+- **Real-time STT** — DeepSeek ASR (default on the NAS since 2026-12-02: live audio cut at pauses, one request per utterance) or Google Cloud Speech-to-Text streaming (`stt.provider`), with auto-reconnect, backoff and an Apple on-device backup recognizer
 - **AI translation** — Gemini 2.5 Flash-Lite for fast, context-aware translation with language detection
 - **Multi-account danmaku** — Bot pool with per-output account assignment and round-robin delivery
 - **Danmaku commands** — `/off` `/on` `/list` `/help` commands in live room with UID whitelist
@@ -71,7 +71,7 @@ Real-time live stream translator — captures audio, transcribes with Google STT
 ## Prerequisites
 
 - Linux with ffmpeg
-- Google Cloud service account with Speech-to-Text API enabled
+- DeepSeek API key with balance (`stt.provider: deepseek`) or a Google Cloud service account with Speech-to-Text API enabled (`stt.provider: google`)
 - Gemini API key
 - Bilibili account cookies — or add via web UI QR login
 
@@ -79,7 +79,10 @@ Real-time live stream translator — captures audio, transcribes with Google STT
 
 ```yaml
 stt:
-  credentials: "google-credentials.json"   # relative to config dir
+  provider: deepseek                       # deepseek | google
+  credentials: "google-credentials.json"   # Google (relative to config dir); kept for switching back
+  deepseek:
+    api_key_file: "deepseek-api-key"       # 0600, relative to config dir (or env DEEPSEEK_API_KEY)
 
 translation:
   api_key: "your-gemini-api-key"
@@ -238,7 +241,9 @@ internal/
     config.go            YAML config with defaults + old format migration
     watcher.go           fsnotify hot reload
   stt/
+    deepseek.go          DeepSeek ASR (whole-file API) driven by segmenter.go (cuts at pauses)
     google.go            Google STT streaming (auto-reconnect, backoff)
+    apple.go, failover.go  Apple backup recognizer + primary/backup switch policy
   translate/
     gemini.go            Gemini translation client
   transcript/
@@ -265,7 +270,7 @@ Dockerfile               Multi-stage build (golang → debian-slim + ffmpeg)
 
 ## Cost
 
-~$2/hr/stream (mostly Google STT). Gemini Flash translation is negligible.
+Speech recognition: DeepSeek ASR ≈ $0.12 per stream-hour ($0.116/h of audio, billed per second; $0.06 at the limited-time price). Google STT was ~$2/hr/stream. Gemini Flash translation is negligible.
 
 ## License
 

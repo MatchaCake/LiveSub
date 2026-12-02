@@ -1,11 +1,15 @@
 // sttbench compares speech recognizers on recorded audio and rehearses STT failover.
 // It never touches Bilibili: no stream capture, no danmaku.
 //
-//	sttbench bench -pcm a.pcm [-providers google,apple] [-lang ja-JP] [-alt zh] \
+//	sttbench bench -pcm a.pcm [-providers google,apple,deepseek] [-max-seg 15] [-lang ja-JP] [-alt zh] \
 //	        -apple-url ws://192.168.1.211:8790/v1/stream -secret-file s.txt [-engine dictation] \
 //	        [-config configs/config.yaml -translate zh-CN] > out.jsonl
 //	    Streams a 16 kHz mono s16le file to each provider at real-time pace, concurrently,
 //	    and prints one JSON line per result (arrive = seconds since start, end = audio time).
+//	    deepseek reads its key from $DEEPSEEK_API_KEY and is billed per segment sent.
+//
+//	sttbench segments -pcm a.pcm [-max-seg 15]
+//	    Offline: how the DeepSeek segmenter cuts the file (no API calls).
 //
 //	sttbench drill -pcm a.pcm -minutes 6 -break 150 -apple-url … -secret-file … [-config …]
 //	    Runs the real pipeline STT loop (agent.RunSTT) on the file, looped at real-time pace,
@@ -31,6 +35,12 @@ import (
 	"github.com/christian-lee/livesub/internal/translate"
 	"google.golang.org/api/option"
 )
+
+// dsMaxSeg is the DeepSeek segment cap (-max-seg).
+var dsMaxSeg time.Duration
+
+// dsKey is the DeepSeek key from -deepseek-key-file ("" = $DEEPSEEK_API_KEY).
+var dsKey string
 
 // pacedReader serves data at 32000 bytes/s from t0, optionally looping, until limit.
 type pacedReader struct {
@@ -99,6 +109,8 @@ func main() {
 	breakSec := fs.Float64("break", 150, "drill: Google is unreachable for the first N seconds")
 	probe := fs.Int("probe", 20, "drill: probe interval seconds")
 	segment := fs.Int("segment", 60, "drill: backup segment seconds")
+	maxSeg := fs.Float64("max-seg", 15, "segments/deepseek: longest segment, seconds")
+	dsKeyFile := fs.String("deepseek-key-file", "", "bench: file holding the DeepSeek API key (default $DEEPSEEK_API_KEY)")
 	_ = fs.Parse(os.Args[2:])
 
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo})))
@@ -129,7 +141,18 @@ func main() {
 	}
 	ctx := context.Background()
 
+	dsMaxSeg = time.Duration(*maxSeg * float64(time.Second))
+	if *dsKeyFile != "" {
+		k, err := (config.STTDeepSeekConfig{APIKeyFile: *dsKeyFile}).ResolveKey()
+		if err != nil {
+			fatal("%v", err)
+		}
+		dsKey = k
+	}
 	switch mode {
+	case "segments":
+		segments(data, *maxSeg)
+		return
 	case "bench":
 		bench(ctx, data, *lang, altLangs, strings.Split(*providers, ","), &stt.AppleSTT{
 			URL: *appleURL, Secret: secret, Language: *lang, Engine: *engine, Fast: !*slow, Segment: time.Hour,
@@ -177,6 +200,20 @@ func bench(ctx context.Context, data []byte, lang string, alt []string, provider
 					time.Sleep(time.Until(t0)) // dial at t0 like Google, then pace from there
 					r.t0 = time.Now()
 					done <- apple.Stream(ctx, r, ch)
+				case "deepseek":
+					// Key from $DEEPSEEK_API_KEY only. Billed: every segment sent, rounded up to 1 s.
+					key := dsKey
+					if key == "" {
+						key = os.Getenv("DEEPSEEK_API_KEY")
+					}
+					if key == "" {
+						done <- fmt.Errorf("deepseek: no -deepseek-key-file and DEEPSEEK_API_KEY is not set")
+						return
+					}
+					ds := &stt.DeepSeekSTT{APIKey: key, Language: lang, Seg: stt.Segmenter{MaxLen: dsMaxSeg}}
+					time.Sleep(time.Until(t0))
+					r.t0 = time.Now()
+					done <- ds.Stream(ctx, r, ch)
 				default:
 					done <- fmt.Errorf("unknown provider %q", p)
 				}
@@ -255,4 +292,25 @@ func drill(ctx context.Context, data []byte, lang string, alt []string, fb confi
 		}
 	}
 	slog.Info("drill end", "elapsed", time.Since(start).Round(time.Second))
+}
+
+// segments prints how stt.Segmenter would cut the file for a whole-file recognizer
+// (DeepSeek), offline: one JSON line per segment, then a summary on stderr.
+func segments(data []byte, maxSeg float64) {
+	sg := &stt.Segmenter{MaxLen: time.Duration(maxSeg * float64(time.Second))}
+	enc := json.NewEncoder(os.Stdout)
+	var segs []stt.Segment
+	for off := 0; off < len(data); off += 3200 {
+		segs = append(segs, sg.Push(data[off:min(off+3200, len(data))])...)
+	}
+	if s, ok := sg.Flush(); ok {
+		segs = append(segs, s)
+	}
+	var kept time.Duration
+	for _, s := range segs {
+		kept += s.End - s.Start
+		_ = enc.Encode(map[string]any{"start": s.Start.Seconds(), "end": s.End.Seconds(), "len": (s.End - s.Start).Seconds(), "reason": s.Reason})
+	}
+	total := time.Duration(len(data)) * time.Second / 32000
+	fmt.Fprintf(os.Stderr, "segments=%d audio=%s sent=%s (%.0f%%)\n", len(segs), total.Round(time.Second), kept.Round(time.Second), 100*kept.Seconds()/total.Seconds())
 }

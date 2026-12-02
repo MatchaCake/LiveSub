@@ -339,9 +339,10 @@ Type these into the Bilibili live chat:
 
 #### Subtitles suddenly less accurate / names not recognized
 
-- When Google speech recognition fails, LiveSub switches to a backup recognizer (Apple's on-device recognition on the Mac mini) and switches back when Google recovers — nothing to do
+- Speech recognition now uses DeepSeek by default (since 2026-12-02; the admin can switch back to Google with one config line). DeepSeek emits a line once the speaker pauses, about 1 s later than Google, but lines are shorter so the overall delay feels the same; singing is worse than Google, Chinese mixed into Japanese is better
+- When the primary recognizer (DeepSeek or Google) fails, or the DeepSeek balance runs out, LiveSub switches to a backup recognizer (Apple's on-device recognition on the Mac mini) and switches back when Google recovers — nothing to do
 - The backup only recognizes the streamer's main language; normal talk is readable, but names, superchat name reading, singing and noisy scenes are worse than Google
-- The backup is off by default and enabled by the admin in the config; when the Mac mini is off there is no backup and subtitles wait for Google as before
+- The backup is off by default and enabled by the admin in the config; when the Mac mini is off there is no backup and subtitles wait for the primary as before
 
 #### Danmaku text is cut off
 

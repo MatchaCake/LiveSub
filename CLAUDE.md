@@ -1,7 +1,7 @@
 # CLAUDE.md — LiveSub
 
 ## Overview
-Real-time Bilibili live stream translator. One Docker container per streamer. Captures audio via ffmpeg, transcribes with Google Cloud STT, translates to multiple languages with Gemini, sends translated danmaku to Bilibili via bot pool. Web control panel with multi-user auth.
+Real-time Bilibili live stream translator. One Docker container per streamer. Captures audio via ffmpeg, transcribes with DeepSeek ASR (primary since 2026-12-02; Google Cloud STT one config line away, Apple on-device as backup), translates to multiple languages with Gemini, sends translated danmaku to Bilibili via bot pool. Web control panel with multi-user auth.
 
 ## Module
 `github.com/christian-lee/livesub`
@@ -9,7 +9,7 @@ Real-time Bilibili live stream translator. One Docker container per streamer. Ca
 ## Architecture
 ```
 Agent (per streamer):
-  ffmpeg (PCM) → Google STT → Translation Fan-out (Gemini) → Controller
+  ffmpeg (PCM) → STT (DeepSeek ASR | Google; Apple backup) → Translation Fan-out (Gemini) → Controller
 
 Controller:
   Receives multi-lang Translation → routes to Outputs → Bot Pool
@@ -31,9 +31,9 @@ Bot Pool:
 - `internal/bot/` — Bot interface, BilibiliBot, Pool (uses `github.com/MatchaCake/bilibili_dm_lib`)
 - `internal/controller/` — Translation routing, ordered sender, pause control
 - `internal/audio/` — ffmpeg capture (`capture.go`), Bilibili stream URL fetch (`bilibili.go`)
-- `internal/stt/` — Google Cloud STT streaming client with auto-reconnect; `apple.go` backup recognizer client, `failover.go` switch policy + Google probe
+- `internal/stt/` — `deepseek.go` DeepSeek ASR primary (whole-file API) + `segmenter.go` (cuts live audio at pauses); `google.go` Google Cloud STT streaming client; `apple.go` backup recognizer client, `failover.go` switch policy + Google probe
 - `tools/apple-stt-server/` — the backup recognizer service on the Mac mini (Swift + node front, own README)
-- `cmd/sttbench/` — compare recognizers on recorded audio (`bench`) and rehearse failover (`drill`); never touches Bilibili
+- `cmd/sttbench/` — compare recognizers on recorded audio (`bench`, providers google/apple/deepseek), show DeepSeek segmentation offline (`segments`), rehearse failover (`drill`); never touches Bilibili
 - `internal/translate/` — Gemini translation client (target lang per-call)
 - `internal/web/` — HTTP server, auth, control panel, admin panel
 - `internal/auth/` — SQLite user/session/account management, Bilibili QR login
@@ -158,9 +158,85 @@ the room as a subtitle. Viewers see subtitles stop for five minutes.
   `alt_langs: []` for Japanese-only streamers. Note `alt_langs` is read when the
   pipeline starts — a config hot reload does not reach a running stream.
 
+## STT primary: DeepSeek ASR (2026-12-02)
+
+`stt.provider: deepseek` makes DeepSeek's speech-to-text tool API the primary recognizer
+(`POST https://api.deepseek.com/v1/tools/asr`, docs https://api-docs.deepseek.com/guides/asr/).
+Note: https://api-docs.deepseek.com/api/tts/ is the opposite direction (text → speech) and is
+not used. Google's credentials stay in the config; **switch back = `provider: google`**. Both
+are read when a stream starts (a running stream keeps its recognizer). The Apple backup and
+the failover policy below apply unchanged to whichever is primary.
+
+```yaml
+stt:
+    provider: deepseek                 # google | deepseek
+    credentials: /…/configs/google-credentials.json   # kept for switching back
+    deepseek:
+        api_key_file: deepseek-api-key # relative to the config; root 0600 on the NAS. Else $DEEPSEEK_API_KEY
+        # max_segment_sec: 15   pause_ms: 500   timeout_sec: 10   max_inflight: 2   fail_after: 3  (defaults)
+    fallback: { … apple, unchanged … }
+```
+
+The API is **not streaming**: one request = one whole WAV (≤ 120 s, ≤ 8 MiB) → full transcript,
+no interim results, no timestamps, no language parameter (auto-detected; 21 languages incl. ja,
+zh, yue, en). So `internal/stt/segmenter.go` cuts the live audio into utterances and each one is
+uploaded on its own:
+- A segment ends at a **pause** (500 ms below the noise floor + 8 dB, after ≥ 300 ms of voice),
+  or at **15 s** non-stop (singing, talking over music) — then cut at the quietest 100 ms of the
+  last 3 s and the rest carried over. Segments are **contiguous, never overlapping**: without
+  timestamps overlapping transcripts can't be merged reliably. Quiet audio with no voice is not
+  sent (300 ms pre-roll kept). Paused outputs (no audio for 1.5 s) flush the buffered line.
+- Why pauses and not fixed windows (measured with the local Apple recognizer, free): transcribing
+  pause-cut segments vs the whole file differs by 4.8 % / 5.8 % on two talk samples (same char
+  count); fixed 6 s windows 9.3 % / 6.3 % and lose ~6 % of the characters at the cuts.
+- Bounded: 10 s per request, 1 retry (429/5xx/connection errors only, never after a timeout),
+  ≤ 2 requests in flight per stream, > 3 waiting segments → the oldest is dropped (WARN
+  `DeepSeek ASR too slow, dropped a segment`). Results are emitted in audio order.
+- Failure → failover: 3 failed segments in a row (1 if none succeeded yet in this stream), or
+  401/402/403 (bad key / **no balance**: `Insufficient Balance`) end the stream with an error that
+  counts like a failed Google stream, so the Apple backup takes over after the usual run; the
+  prober sends 1 s of silence to DeepSeek every 60 s (billed as 1 s) and 2 good probes switch back.
+  **When the balance runs out, streams go to the Apple backup, not to Google** — top up, or set
+  `provider: google`.
+- Results carry the streamer's `source_lang` (like the backup). DeepSeek writes Chinese when the
+  streamer speaks Chinese (thanks to viewers, mixed zh/ja clips) and renders some laughs /
+  exclamations as 哈哈 / 啊 — they go through translation like any line.
+- Key: only from `api_key_file` / `$DEEPSEEK_API_KEY`, sent only in the Authorization header;
+  errors carry status + DeepSeek's message, never the key; audio is never logged.
+- Startup logs `STT setup primary=deepseek effective=deepseek key=ok backup_enabled=true`; each
+  stream logs `STT primary configured provider=deepseek` (and `STT backup configured`). With the key
+  file missing/empty a stream logs ERROR and runs on Google.
+
+Measured 2026-12-02 (same audio as the Apple comparison below, 向日葵 3D Live replay, ja-JP;
+"divergence" = CER against Google, numerals normalized, Google is not ground truth):
+
+| sample | DeepSeek vs Google | Apple vs Google | DeepSeek vs Apple |
+|---|---|---|---|
+| talk 1 / talk 2 (3 min each) | 23 % / 16 % | 17 % / 15 % | 19 % / 13 % |
+| superchat names | 34 % (all three garble names) | 28 % | 27 % |
+| singing (2 min) | 47 % (worse than Google: 「朝まで踊ろう」→「朝まであたらわ」) | 37 % | 38 % |
+| mixed zh/ja clip with a child | transcribes both languages (Google, ja-JP only, got 177 chars, DeepSeek 321; the Chinese is real — Apple zh-CN hears the same) | — | — |
+
+Reading talk 2 side by side, DeepSeek is as good as Google (it also got 「3Dライブ」 and a remark
+about the temperature that both others missed). At real-time pace on 60 s of talk: text arrives
+0.7–1.9 s (p50 1.2 s) after a segment closes, i.e. ≈ 1.7 s after the speaker stops (Google final
+≈ 0.8 s); but lines are shorter (11 vs 7 per minute), so the **average delay per character is the
+same, p50 4.0 s for both**. A 90 s file is recognized in 2.3–5 s. NAS → api.deepseek.com: TLS
+65 ms. Rate limit: 50 requests in flight per account (3 rooms × 2 = 6).
+
+Cost: $0.116 per hour of audio ($0.058 limited-time price), billed per second, each request rounded
+up to a whole second — with ~11 segments a minute that is ≈ +9 %, and ~97 % of the audio is sent:
+**≈ $0.12 per stream-hour (≈ ¥0.85), ≈ $0.06 at the limited-time price.** The ¥50 balance
+of 2026-12-02 covers ≈ 55–115 stream-hours.
+
+Rehearse / compare: `sttbench segments -pcm a.pcm` (offline, free) shows the cuts;
+`sttbench bench -pcm a.pcm -providers deepseek[,google,apple] -deepseek-key-file …` runs the real
+client at real-time pace (billed).
+
 ## STT backup: Apple on-device recognizer (2026-11-30)
 
-Google is the only primary. `stt.fallback` adds a **backup** that is used only while Google
+The primary is Google or (since 2026-12-02) DeepSeek; below, "Google" means whichever is primary.
+`stt.fallback` adds a **backup** that is used only while the primary
 is down: Apple's on-device SpeechAnalyzer (`SpeechTranscriber`) on the Mac mini, served by
 `tools/apple-stt-server` (WebSocket, `ws://192.168.1.211:8790/v1/stream`, shared secret; see its
 README). **Off unless `enabled: true`.** Read when a pipeline starts (like `alt_langs`).
@@ -183,7 +259,7 @@ Switching (`internal/agent/stt_loop.go`, policy in `internal/stt/failover.go`):
   of fast 429/503s is not an outage), or Google failing for **≥ 60 s** with ≥ 2 failures.
   305 s rotations, language-lock rebuilds and a stream that ran > 1 min count as healthy;
   failures while every output is paused / `Audio Timeout` don't count. Logged WARN
-  `Google STT unavailable, switching to backup recognizer`.
+  `primary STT unavailable, switching to backup recognizer primary=…` (before 2026-12-02: `Google STT unavailable…`).
 - Google unreachable used to hang silently: the client library waits for a connection
   (default timeout 5000 s), so `StreamingRecognize` never returned and nothing reconnected.
   Now a stream that does not open within 15 s, or whose audio `Send` blocks for 20 s (dead
@@ -193,9 +269,10 @@ Switching (`internal/agent/stt_loop.go`, policy in `internal/stt/failover.go`):
   can never take audio meant for the next stream.
 - While on the backup a prober opens a real Google stream with 0.5 s of silence every 60 s;
   **2 good probes in a row** end the backup stream gracefully (finals flushed) and Google
-  resumes: WARN `Google STT recovered, switching back from backup recognizer`.
+  resumes: WARN `primary STT recovered, switching back from backup recognizer`. (DeepSeek primary: the probe
+  is 1 s of silence sent to the ASR API.)
 - Backup unreachable (Mac mini off/rebooting, wrong secret …): ERROR `backup STT failed, going
-  back to retrying Google`; the loop retries Google exactly as without a backup and leaves the
+  back to retrying the primary`; the loop retries Google exactly as without a backup and leaves the
   backup alone for 120 s. The pipeline never stops because of the backup.
 - Backup results: one language only (the streamer's `source_lang`; no `alt_langs`, so no
   language lock), confidence 0, lowercase language code like Google (`ja-jp`). Backup streams
@@ -274,7 +351,7 @@ bili-digest `refresh.py`): cookie/info → correspond (RSA-OAEP-SHA256 `refresh_
 ## Dependencies
 - `github.com/MatchaCake/bilibili_dm_lib` — Danmaku sending
 - `github.com/MatchaCake/bilibili_stream_lib` — Stream monitoring & audio capture
-- `cloud.google.com/go/speech` — Google STT
+- `cloud.google.com/go/speech` — Google STT (DeepSeek ASR is plain HTTPS, no SDK)
 - `google.golang.org/genai` — Gemini
 - `github.com/mattn/go-sqlite3` — SQLite
 - `github.com/fsnotify/fsnotify` — Config hot reload

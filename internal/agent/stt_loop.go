@@ -11,7 +11,8 @@ import (
 	"github.com/christian-lee/livesub/internal/stt"
 )
 
-// runSTT feeds audio to Google, reconnecting on its ~305 s rotation, language-lock
+// runSTT feeds audio to the primary recognizer (Google, or DeepSeek with
+// stt.provider: deepseek; "Google" below means whichever is primary), reconnecting on its ~305 s rotation, language-lock
 // rebuilds and errors (with backoff), until audio EOF or ctx is done.
 //
 // With a backup configured (WithFallback) a run of Google failures — FailThreshold
@@ -21,7 +22,7 @@ import (
 // without a backup and leaves the backup alone for BackupCooldown.
 func (a *Agent) runSTT(ctx context.Context, audio io.Reader, resultsCh chan<- stt.StreamResult) {
 	sc := a.streamer
-	var client googleRecognizer
+	var client primaryRecognizer
 	defer func() {
 		if client != nil {
 			client.Close()
@@ -65,7 +66,7 @@ func (a *Agent) runSTT(ctx context.Context, audio io.Reader, resultsCh chan<- st
 		}
 
 		if client == nil {
-			c, err := a.newGoogle(ctx)
+			c, err := a.newPrimary(ctx)
 			if err != nil {
 				if a.failover == nil {
 					slog.Error("STT reconnect failed", "err", err)
@@ -155,7 +156,7 @@ func (a *Agent) runBackup(ctx context.Context, pump *audioPump, resultsCh chan<-
 	sc := a.streamer
 	f := a.failover
 	f.EnterBackup()
-	slog.Warn("Google STT unavailable, switching to backup recognizer", "name", sc.Name, "provider", "apple",
+	slog.Warn("primary STT unavailable, switching to backup recognizer", "name", sc.Name, "primary", a.primaryName(), "provider", "apple",
 		"consecutive_failures", f.Failures())
 
 	pctx, stopProbe := context.WithCancel(ctx)
@@ -178,13 +179,13 @@ func (a *Agent) runBackup(ctx context.Context, pump *audioPump, resultsCh chan<-
 		}
 		switch {
 		case errors.Is(err, stt.ErrBackupStopped):
-			slog.Warn("Google STT recovered, switching back from backup recognizer", "name", sc.Name,
+			slog.Warn("primary STT recovered, switching back from backup recognizer", "name", sc.Name, "primary", a.primaryName(),
 				"on_backup", time.Since(started).Round(time.Second))
 			return false
 		case errors.Is(err, stt.ErrBackupRotation):
 			select {
 			case <-recovered:
-				slog.Warn("Google STT recovered, switching back from backup recognizer", "name", sc.Name,
+				slog.Warn("primary STT recovered, switching back from backup recognizer", "name", sc.Name, "primary", a.primaryName(),
 					"on_backup", time.Since(started).Round(time.Second))
 				return false
 			default:
@@ -192,7 +193,7 @@ func (a *Agent) runBackup(ctx context.Context, pump *audioPump, resultsCh chan<-
 			slog.Info("backup STT stream rotated, reconnecting", "name", sc.Name)
 		default:
 			f.BackupFailed()
-			slog.Error("backup STT failed, going back to retrying Google", "name", sc.Name, "err", err,
+			slog.Error("backup STT failed, going back to retrying the primary", "name", sc.Name, "primary", a.primaryName(), "err", err,
 				"retry_backup_after", f.Policy().BackupCooldown, "on_backup", time.Since(started).Round(time.Second))
 			return false
 		}
@@ -210,14 +211,14 @@ func (a *Agent) probeLoop(ctx context.Context, recovered chan struct{}) {
 			return
 		case <-t.C:
 		}
-		err := a.probeGoogle(ctx)
+		err := a.probePrimary(ctx)
 		if ctx.Err() != nil {
 			return
 		}
 		if err != nil {
-			slog.Info("Google STT probe failed, staying on backup", "name", a.streamer.Name, "err", err)
+			slog.Info("primary STT probe failed, staying on backup", "name", a.streamer.Name, "primary", a.primaryName(), "err", err)
 		} else {
-			slog.Info("Google STT probe ok", "name", a.streamer.Name)
+			slog.Info("primary STT probe ok", "name", a.streamer.Name, "primary", a.primaryName())
 		}
 		if a.failover.ProbeResult(err == nil) {
 			close(recovered)

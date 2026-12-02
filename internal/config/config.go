@@ -28,8 +28,14 @@ type StreamerConfig struct {
 }
 
 type STTConfig struct {
+	// Provider is the primary recognizer: "google" (default) or "deepseek".
+	// Read when a pipeline starts. Google's credentials stay configured either
+	// way, so switching back is a one-line change.
 	Provider    string `yaml:"provider" json:"provider"`
 	Credentials string `yaml:"credentials" json:"credentials"`
+	// DeepSeek configures provider "deepseek" (DeepSeek ASR, not streaming;
+	// see internal/stt/deepseek.go).
+	DeepSeek STTDeepSeekConfig `yaml:"deepseek,omitempty" json:"-"`
 	// Fallback is the backup recognizer used while Google is unavailable
 	// (internal/stt Failover). Off unless fallback.enabled is true. Read when a
 	// pipeline starts, like alt_langs: hot reload does not reach a running stream.
@@ -57,6 +63,48 @@ type STTFallbackConfig struct {
 	RecoverAfter      int `yaml:"recover_after,omitempty"`       // good probes to switch back (default 2)
 	BackupCooldownSec int `yaml:"backup_cooldown_sec,omitempty"` // after backup failure (default 120)
 	SegmentSec        int `yaml:"segment_sec,omitempty"`         // backup stream length (default 300)
+}
+
+// STTDeepSeekConfig configures DeepSeek speech-to-text as the primary
+// recognizer. The API key is never inline: it comes from api_key_file (root
+// 0600, relative to the config file) or, if that is unset, the
+// DEEPSEEK_API_KEY environment variable.
+type STTDeepSeekConfig struct {
+	APIKeyFile    string `yaml:"api_key_file,omitempty"`
+	URL           string `yaml:"url,omitempty"`             // default https://api.deepseek.com/v1/tools/asr
+	MaxSegmentSec int    `yaml:"max_segment_sec,omitempty"` // longest uploaded segment (default 15, API max 120)
+	PauseMs       int    `yaml:"pause_ms,omitempty"`        // pause that ends a segment (default 500)
+	TimeoutSec    int    `yaml:"timeout_sec,omitempty"`     // per request (default 10)
+	MaxInflight   int    `yaml:"max_inflight,omitempty"`    // concurrent requests per stream (default 2)
+	FailAfter     int    `yaml:"fail_after,omitempty"`      // failed segments in a row that end a stream (default 3)
+}
+
+// ResolveKey returns the DeepSeek API key (api_key_file, else $DEEPSEEK_API_KEY).
+func (d STTDeepSeekConfig) ResolveKey() (string, error) {
+	if d.APIKeyFile != "" {
+		b, err := os.ReadFile(d.APIKeyFile)
+		if err != nil {
+			return "", fmt.Errorf("stt.deepseek: read api_key_file: %w", err)
+		}
+		k := strings.TrimSpace(string(b))
+		if k == "" {
+			return "", fmt.Errorf("stt.deepseek: api_key_file is empty")
+		}
+		return k, nil
+	}
+	if k := strings.TrimSpace(os.Getenv("DEEPSEEK_API_KEY")); k != "" {
+		return k, nil
+	}
+	return "", fmt.Errorf("stt.deepseek: no api_key_file and DEEPSEEK_API_KEY is not set")
+}
+
+// PrimaryProvider is the normalized stt.provider ("google" when empty).
+func (c STTConfig) PrimaryProvider() string {
+	p := strings.ToLower(strings.TrimSpace(c.Provider))
+	if p == "" {
+		return "google"
+	}
+	return p
 }
 
 // Active reports whether a usable fallback is configured.
@@ -178,6 +226,9 @@ func Load(path string) (*Config, error) {
 		cfg.STT.Credentials = filepath.Join(configDir, cfg.STT.Credentials)
 	}
 
+	if f := cfg.STT.DeepSeek.APIKeyFile; f != "" && !filepath.IsAbs(f) {
+		cfg.STT.DeepSeek.APIKeyFile = filepath.Join(filepath.Dir(path), f)
+	}
 	if f := cfg.STT.Fallback.SecretFile; f != "" && !filepath.IsAbs(f) {
 		cfg.STT.Fallback.SecretFile = filepath.Join(filepath.Dir(path), f)
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -26,16 +27,19 @@ type Agent struct {
 	// Backup speech recognizer (nil = Google only, the default).
 	backup   *stt.AppleSTT
 	failover *stt.Failover
-	// probeGoogle is stt.ProbeGoogle; replaced in tests.
-	probeGoogle func(ctx context.Context) error
-	// newGoogle builds the primary recognizer; replaced in tests.
-	newGoogle func(ctx context.Context) (googleRecognizer, error)
+	// primary names the primary recognizer for logs: "google" (default) or "deepseek".
+	primary string
+	// probePrimary checks the primary while on the backup (stt.ProbeGoogle /
+	// stt.ProbeDeepSeek); replaced in tests.
+	probePrimary func(ctx context.Context) error
+	// newPrimary builds the primary recognizer; replaced in tests.
+	newPrimary func(ctx context.Context) (primaryRecognizer, error)
 	// minBackoff is the first STT reconnect backoff (0 = 1s); shortened in tests.
 	minBackoff time.Duration
 }
 
-// googleRecognizer is the part of *stt.GoogleSTT the pipeline uses.
-type googleRecognizer interface {
+// primaryRecognizer is the part of *stt.GoogleSTT / *stt.DeepSeekSTT the pipeline uses.
+type primaryRecognizer interface {
 	Stream(ctx context.Context, audio io.Reader, results chan<- stt.StreamResult) error
 	SetLockThreshold(n int)
 	Close() error
@@ -60,12 +64,68 @@ func (a *Agent) SetGoogleOptions(opts func() []option.ClientOption) {
 		opts = func() []option.ClientOption { return nil }
 	}
 	sc := a.streamer
-	a.newGoogle = func(ctx context.Context) (googleRecognizer, error) {
+	a.primary = "google"
+	a.newPrimary = func(ctx context.Context) (primaryRecognizer, error) {
 		return stt.NewGoogleSTT(ctx, sc.SourceLang, sc.AltLangs, opts()...)
 	}
-	a.probeGoogle = func(ctx context.Context) error {
+	a.probePrimary = func(ctx context.Context) error {
 		return stt.ProbeGoogle(ctx, sc.SourceLang, sc.AltLangs, 15*time.Second, opts()...)
 	}
+}
+
+// UseDeepSeek makes DeepSeek ASR the primary recognizer (stt.provider:
+// deepseek) instead of Google. key is the resolved API key. The backup and the
+// failover policy are unchanged: DeepSeek failures count exactly like Google's.
+func (a *Agent) UseDeepSeek(dc config.STTDeepSeekConfig, key string) *Agent {
+	sec := func(n int) time.Duration { return time.Duration(n) * time.Second }
+	sc := a.streamer
+	mk := func() *stt.DeepSeekSTT {
+		return &stt.DeepSeekSTT{
+			URL:         dc.URL,
+			APIKey:      key,
+			Language:    sc.SourceLang,
+			Client:      deepSeekHTTP,
+			Timeout:     sec(dc.TimeoutSec),
+			MaxInflight: dc.MaxInflight,
+			FailAfter:   dc.FailAfter,
+			Seg: stt.Segmenter{
+				MaxLen:   sec(dc.MaxSegmentSec),
+				QuietFor: time.Duration(dc.PauseMs) * time.Millisecond,
+			},
+		}
+	}
+	a.primary = "deepseek"
+	a.newPrimary = func(context.Context) (primaryRecognizer, error) { return mk(), nil }
+	a.probePrimary = func(ctx context.Context) error {
+		ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		return stt.ProbeDeepSeek(ctx, mk())
+	}
+	url := dc.URL
+	if url == "" {
+		url = stt.DeepSeekASRURL
+	}
+	slog.Info("STT primary configured", "name", sc.Name, "provider", "deepseek", "url", url,
+		"max_segment_sec", dc.MaxSegmentSec, "lang", sc.SourceLang)
+	return a
+}
+
+// deepSeekHTTP is shared by all DeepSeek streams (connection reuse). Per-request
+// deadlines come from DeepSeekSTT.Timeout.
+var deepSeekHTTP = &http.Client{Transport: &http.Transport{
+	Proxy:                 http.ProxyFromEnvironment,
+	MaxIdleConnsPerHost:   8,
+	IdleConnTimeout:       90 * time.Second,
+	TLSHandshakeTimeout:   10 * time.Second,
+	ResponseHeaderTimeout: 60 * time.Second,
+	ForceAttemptHTTP2:     true,
+}}
+
+func (a *Agent) primaryName() string {
+	if a.primary == "" {
+		return "google"
+	}
+	return a.primary
 }
 
 // RunSTT runs only the speech-recognition loop of the pipeline on audio until

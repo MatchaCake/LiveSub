@@ -2,8 +2,10 @@ package agent
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -76,8 +78,8 @@ func (silence) Read(p []byte) (int, error) {
 
 func testAgent(appleURL string, googleErr func() error, probeErr func() error) *Agent {
 	a := &Agent{streamer: config.StreamerConfig{Name: "t", SourceLang: "ja-JP"}}
-	a.newGoogle = func(context.Context) (googleRecognizer, error) { return &fakeGoogle{err: googleErr}, nil }
-	a.probeGoogle = func(context.Context) error { return probeErr() }
+	a.newPrimary = func(context.Context) (primaryRecognizer, error) { return &fakeGoogle{err: googleErr}, nil }
+	a.probePrimary = func(context.Context) error { return probeErr() }
 	a.minBackoff = 10 * time.Millisecond
 	a.backup = &stt.AppleSTT{URL: appleURL, Secret: "s", Language: "ja-JP", Segment: 300 * time.Millisecond, DialTimeout: time.Second}
 	a.failover = stt.NewFailover(stt.FailoverPolicy{FailMin: time.Millisecond, ProbeInterval: 50 * time.Millisecond, BackupCooldown: 300 * time.Millisecond})
@@ -197,7 +199,7 @@ func TestAudioTimeoutDoesNotFailOver(t *testing.T) {
 func TestNoBackupConfigured(t *testing.T) {
 	var calls atomic.Int32
 	a := &Agent{streamer: config.StreamerConfig{Name: "t", SourceLang: "ja-JP"}, minBackoff: time.Millisecond}
-	a.newGoogle = func(context.Context) (googleRecognizer, error) {
+	a.newPrimary = func(context.Context) (primaryRecognizer, error) {
 		return &fakeGoogle{err: func() error {
 			if calls.Add(1) <= 5 {
 				return errors.New("rpc error: code = Unavailable")
@@ -246,5 +248,144 @@ func TestAudioPumpStaleViewTakesNothing(t *testing.T) {
 	pw.Close()
 	if _, err := live.Read(buf); err != io.EOF {
 		t.Fatalf("after audio EOF: %v", err)
+	}
+}
+
+// speechLoop serves 1 s of tone + 0.7 s of silence, repeated, at ~20× real time:
+// something the DeepSeek segmenter cuts into one segment per burst.
+type speechLoop struct {
+	pcm []byte
+	off int
+}
+
+func newSpeechLoop() *speechLoop {
+	n := 16000
+	b := make([]byte, 2*(n+n*7/10))
+	for i := range n {
+		v := int16(0.3 * 32767 * math.Sin(2*math.Pi*300*float64(i)/16000))
+		binary.LittleEndian.PutUint16(b[2*i:], uint16(v))
+	}
+	return &speechLoop{pcm: b}
+}
+
+func (s *speechLoop) Read(p []byte) (int, error) {
+	time.Sleep(5 * time.Millisecond)
+	n := min(len(p), 3200, len(s.pcm)-s.off)
+	copy(p, s.pcm[s.off:s.off+n])
+	s.off = (s.off + n) % len(s.pcm)
+	return n, nil
+}
+
+// fakeDeepSeek answers "deepseek" for every segment, or fail(w) while it returns true.
+func fakeDeepSeek(fail func(w http.ResponseWriter) bool) *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, _, err := r.FormFile("file"); err != nil || r.Header.Get("Authorization") != "Bearer k" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if fail(w) {
+			return
+		}
+		_, _ = io.WriteString(w, `{"request_id":"1","text":"deepseek","duration_ms":1000}`)
+	}))
+}
+
+func runAudio(t *testing.T, a *Agent, audio io.Reader, until func(string) bool) string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	ch := make(chan stt.StreamResult, 100)
+	done := make(chan struct{})
+	go func() { defer close(done); a.runSTT(ctx, audio, ch) }()
+	var s sequence
+	for {
+		select {
+		case r := <-ch:
+			if r.IsFinal {
+				s.add(r.Text)
+				if until(s.String()) {
+					cancel()
+					<-done
+					return s.String()
+				}
+			}
+		case <-ctx.Done():
+			<-done
+			t.Fatalf("timed out; finals so far: %q", s.String())
+		}
+	}
+}
+
+// DeepSeek primary goes down (503): after the usual failure run the pipeline moves
+// to the Apple backup, probes DeepSeek, and comes back once it answers again.
+func TestDeepSeekPrimaryFailoverToBackupAndBack(t *testing.T) {
+	var sessions atomic.Int32
+	apple := fakeAppleServer(t, &sessions)
+	defer apple.Close()
+	var down atomic.Bool
+	ds := fakeDeepSeek(func(w http.ResponseWriter) bool {
+		if down.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return true
+		}
+		return false
+	})
+	defer ds.Close()
+	a := testAgent("ws"+strings.TrimPrefix(apple.URL, "http"), nil, nil)
+	a.UseDeepSeek(config.STTDeepSeekConfig{URL: ds.URL, TimeoutSec: 1}, "k")
+	if a.primaryName() != "deepseek" {
+		t.Fatal("primary not deepseek")
+	}
+	got := runAudio(t, a, newSpeechLoop(), func(s string) bool {
+		if s == "deepseek" {
+			down.Store(true)
+		}
+		if strings.HasSuffix(s, "deepseek apple") {
+			go func() { time.Sleep(200 * time.Millisecond); down.Store(false) }()
+		}
+		return strings.HasSuffix(s, "deepseek apple deepseek")
+	})
+	if got != "deepseek apple deepseek" {
+		t.Fatalf("finals = %q", got)
+	}
+}
+
+// Balance used up (402): every DeepSeek stream ends at its first segment, which
+// is a failure like any other: the backup takes over, nothing hangs.
+func TestDeepSeekNoBalanceFailsOver(t *testing.T) {
+	var sessions atomic.Int32
+	apple := fakeAppleServer(t, &sessions)
+	defer apple.Close()
+	ds := fakeDeepSeek(func(w http.ResponseWriter) bool {
+		w.WriteHeader(http.StatusPaymentRequired)
+		_, _ = io.WriteString(w, `{"error":{"message":"Insufficient Balance"}}`)
+		return true
+	})
+	defer ds.Close()
+	a := testAgent("ws"+strings.TrimPrefix(apple.URL, "http"), nil, nil)
+	a.UseDeepSeek(config.STTDeepSeekConfig{URL: ds.URL, TimeoutSec: 1}, "k")
+	if got := runAudio(t, a, newSpeechLoop(), func(s string) bool { return s == "apple" }); got != "apple" {
+		t.Fatalf("finals = %q", got)
+	}
+}
+
+// DeepSeek unreachable and no backup: the loop keeps retrying with backoff and
+// recovers on its own (never stuck, never exits).
+func TestDeepSeekUnreachableNoBackupRecovers(t *testing.T) {
+	var fails atomic.Int32
+	ds := fakeDeepSeek(func(w http.ResponseWriter) bool {
+		if fails.Add(1) <= 6 {
+			if c, _, err := w.(http.Hijacker).Hijack(); err == nil {
+				c.Close() // connection dropped
+			}
+			return true
+		}
+		return false
+	})
+	defer ds.Close()
+	a := &Agent{streamer: config.StreamerConfig{Name: "t", SourceLang: "ja-JP"}, minBackoff: time.Millisecond}
+	a.UseDeepSeek(config.STTDeepSeekConfig{URL: ds.URL, TimeoutSec: 1}, "k")
+	if got := runAudio(t, a, newSpeechLoop(), func(s string) bool { return s == "deepseek" }); got != "deepseek" {
+		t.Fatalf("finals = %q", got)
 	}
 }

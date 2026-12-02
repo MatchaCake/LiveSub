@@ -72,6 +72,7 @@ func run(cfgPath string) error {
 		return fmt.Errorf("load config: %w", err)
 	}
 	cfg := hotCfg.Get()
+	logSTTSetup(cfg.STT)
 
 	if len(cfg.Streamers) == 0 {
 		return fmt.Errorf("no streamers configured")
@@ -590,6 +591,19 @@ func run(cfgPath string) error {
 
 					// Create and run agent
 					a := agent.New(sc, translator, ctrl)
+					switch stc := hotCfg.Get().STT; stc.PrimaryProvider() {
+					case "google":
+					case "deepseek":
+						// A broken DeepSeek setup must not cost the stream its
+						// subtitles: say so loudly and stay on Google.
+						if key, err := stc.DeepSeek.ResolveKey(); err != nil {
+							slog.Error("stt.provider is deepseek but its API key is unavailable; using Google", "name", sc.Name, "err", err)
+						} else {
+							a.UseDeepSeek(stc.DeepSeek, key)
+						}
+					default:
+						slog.Error("unknown stt.provider; using Google", "name", sc.Name, "provider", stc.Provider)
+					}
 					if fb := hotCfg.Get().STT.Fallback; fb.Active() {
 						if secret, err := fb.ResolveSecret(); err != nil {
 							slog.Error("STT backup disabled: cannot read its secret", "name", sc.Name, "err", err)
@@ -676,4 +690,21 @@ func openBrowser(url string) {
 		cmd = exec.Command("xdg-open", url)
 	}
 	_ = cmd.Start()
+}
+
+// logSTTSetup says at startup which recognizers new streams will use, so a deploy
+// can be checked without waiting for a room to go live. (Each stream reads the
+// then-current config again when it starts.) Never logs the key itself.
+func logSTTSetup(c config.STTConfig) {
+	primary := c.PrimaryProvider()
+	attrs := []any{"primary", primary, "backup_enabled", c.Fallback.Active()}
+	if primary == "deepseek" {
+		if _, err := c.DeepSeek.ResolveKey(); err != nil {
+			slog.Error("STT setup: deepseek API key unavailable, streams will use Google", "err", err)
+			attrs = append(attrs, "effective", "google")
+		} else {
+			attrs = append(attrs, "effective", "deepseek", "key", "ok")
+		}
+	}
+	slog.Info("STT setup", attrs...)
 }
