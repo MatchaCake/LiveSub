@@ -63,6 +63,9 @@ var (
 	// ErrDeepSeekAuth: the API refused the key or the account (401/402/403).
 	// Retrying will not help until someone fixes the key or tops up the balance.
 	ErrDeepSeekAuth = errors.New("stt: DeepSeek refused the API key or account")
+	// ErrDeepSeekNoBalance (with ErrDeepSeekAuth): HTTP 402, the account's
+	// balance is used up.
+	ErrDeepSeekNoBalance = errors.New("stt: DeepSeek balance is used up")
 	// ErrDeepSeekFailing: FailAfter segments in a row could not be recognized.
 	ErrDeepSeekFailing = errors.New("stt: DeepSeek ASR failing")
 )
@@ -390,7 +393,7 @@ func (d *DeepSeekSTT) Stream(ctx context.Context, audio io.Reader, results chan<
 				failures, anyOK = 0, true
 				if r.text != "" {
 					select {
-					case results <- StreamResult{Text: r.text, IsFinal: true, Language: lang, End: r.seg.End}:
+					case results <- StreamResult{Text: r.text, IsFinal: true, Language: lang, End: r.seg.End, Provider: "deepseek"}:
 					case <-ctx.Done():
 						return ctx.Err()
 					}
@@ -400,6 +403,9 @@ func (d *DeepSeekSTT) Stream(ctx context.Context, audio io.Reader, results chan<
 			default:
 				var de *deepSeekError
 				if errors.As(r.err, &de) && de.fatal() {
+					if de.Status == http.StatusPaymentRequired {
+						return fmt.Errorf("%w: %w: %v", ErrDeepSeekAuth, ErrDeepSeekNoBalance, r.err)
+					}
 					return fmt.Errorf("%w: %v", ErrDeepSeekAuth, r.err)
 				}
 				failures++
@@ -481,4 +487,76 @@ var errDropped = errors.New("dropped: recognizer behind real time")
 func ProbeDeepSeek(ctx context.Context, d *DeepSeekSTT) error {
 	_, err := d.recognize(ctx, make([]byte, bytesPerSec))
 	return err
+}
+
+// IsNoBalance reports whether err is DeepSeek's "Insufficient Balance" (HTTP
+// 402), from a stream (ErrDeepSeekNoBalance) or a single request (a probe).
+func IsNoBalance(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrDeepSeekNoBalance) {
+		return true
+	}
+	var de *deepSeekError
+	return errors.As(err, &de) && de.Status == http.StatusPaymentRequired
+}
+
+// DeepSeekBalanceURL is the official balance endpoint (free, not billed).
+const DeepSeekBalanceURL = "https://api.deepseek.com/user/balance"
+
+// DeepSeekBalance is the account balance as reported by GET /user/balance.
+type DeepSeekBalance struct {
+	Available bool               // is_available: the account can make API calls
+	Total     map[string]float64 // total_balance per currency ("CNY", "USD")
+}
+
+// GetDeepSeekBalance queries the account balance (free). balanceURL "" = official.
+func GetDeepSeekBalance(ctx context.Context, client *http.Client, balanceURL, key string) (DeepSeekBalance, error) {
+	if balanceURL == "" {
+		balanceURL = DeepSeekBalanceURL
+	}
+	if client == nil {
+		client = http.DefaultClient
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, balanceURL, nil)
+	if err != nil {
+		return DeepSeekBalance{}, &deepSeekError{Msg: "bad balance URL"}
+	}
+	req.Header.Set("Authorization", "Bearer "+key)
+	req.Header.Set("Accept", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return DeepSeekBalance{}, ctx.Err()
+		}
+		msg := "balance request failed"
+		if ue := (*url.Error)(nil); errors.As(err, &ue) {
+			msg += ": " + ue.Err.Error()
+		}
+		return DeepSeekBalance{}, &deepSeekError{Msg: msg}
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
+	if resp.StatusCode != http.StatusOK {
+		return DeepSeekBalance{}, &deepSeekError{Status: resp.StatusCode, Msg: errorMessage(raw)}
+	}
+	var out struct {
+		IsAvailable  bool `json:"is_available"`
+		BalanceInfos []struct {
+			Currency     string `json:"currency"`
+			TotalBalance string `json:"total_balance"`
+		} `json:"balance_infos"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return DeepSeekBalance{}, &deepSeekError{Status: resp.StatusCode, Msg: "unexpected balance body"}
+	}
+	b := DeepSeekBalance{Available: out.IsAvailable, Total: map[string]float64{}}
+	for _, bi := range out.BalanceInfos {
+		var v float64
+		if _, err := fmt.Sscan(bi.TotalBalance, &v); err == nil {
+			b.Total[strings.ToUpper(bi.Currency)] = v
+		}
+	}
+	return b, nil
 }

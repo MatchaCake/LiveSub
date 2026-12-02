@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -72,7 +73,7 @@ func run(cfgPath string) error {
 		return fmt.Errorf("load config: %w", err)
 	}
 	cfg := hotCfg.Get()
-	logSTTSetup(cfg.STT)
+	logSTTSetup(cfg.STT, cfg.Streamers)
 
 	if len(cfg.Streamers) == 0 {
 		return fmt.Errorf("no streamers configured")
@@ -591,8 +592,12 @@ func run(cfgPath string) error {
 
 					// Create and run agent
 					a := agent.New(sc, translator, ctrl)
-					switch stc := hotCfg.Get().STT; stc.PrimaryProvider() {
+					stc := hotCfg.Get().STT
+					switch p := sc.PrimaryProvider(stc); p {
 					case "google":
+						if sc.STTProvider != "" {
+							slog.Info("STT provider pinned for this room", "name", sc.Name, "provider", p)
+						}
 					case "deepseek":
 						// A broken DeepSeek setup must not cost the stream its
 						// subtitles: say so loudly and stay on Google.
@@ -600,9 +605,18 @@ func run(cfgPath string) error {
 							slog.Error("stt.provider is deepseek but its API key is unavailable; using Google", "name", sc.Name, "err", err)
 						} else {
 							a.UseDeepSeek(stc.DeepSeek, key)
+							// DeepSeek down (no balance, key refused, failing) →
+							// Google first, the Apple backup only if Google is down too.
+							if ok, why := googleUsable(stc); ok && stc.DeepSeek.UseGoogleFallback() {
+								a.WithGoogleSecondary(nil)
+							} else if !ok {
+								slog.Warn("STT: Google cannot stand in for DeepSeek, DeepSeek failures go straight to the backup",
+									"name", sc.Name, "why", why)
+							}
+							a.WithFillerFilter(controller.NewFillerFilter(stc.FillerFilter))
 						}
 					default:
-						slog.Error("unknown stt.provider; using Google", "name", sc.Name, "provider", stc.Provider)
+						slog.Error("unknown stt.provider; using Google", "name", sc.Name, "provider", sc.PrimaryProvider(stc))
 					}
 					if fb := hotCfg.Get().STT.Fallback; fb.Active() {
 						if secret, err := fb.ResolveSecret(); err != nil {
@@ -695,16 +709,57 @@ func openBrowser(url string) {
 // logSTTSetup says at startup which recognizers new streams will use, so a deploy
 // can be checked without waiting for a room to go live. (Each stream reads the
 // then-current config again when it starts.) Never logs the key itself.
-func logSTTSetup(c config.STTConfig) {
+func logSTTSetup(c config.STTConfig, streamers []config.StreamerConfig) {
 	primary := c.PrimaryProvider()
 	attrs := []any{"primary", primary, "backup_enabled", c.Fallback.Active()}
+	var chain []string
 	if primary == "deepseek" {
 		if _, err := c.DeepSeek.ResolveKey(); err != nil {
 			slog.Error("STT setup: deepseek API key unavailable, streams will use Google", "err", err)
 			attrs = append(attrs, "effective", "google")
 		} else {
-			attrs = append(attrs, "effective", "deepseek", "key", "ok")
+			attrs = append(attrs, "effective", "deepseek", "key", "ok", "filler_filter", c.FillerFilter.On())
+			chain = append(chain, "deepseek")
+			switch ok, why := googleUsable(c); {
+			case !ok:
+				attrs = append(attrs, "google_secondary", false, "google_secondary_why", why)
+			case !c.DeepSeek.UseGoogleFallback():
+				attrs = append(attrs, "google_secondary", false, "google_secondary_why", "google_fallback: false")
+			default:
+				attrs = append(attrs, "google_secondary", true)
+				chain = append(chain, "google")
+			}
+		}
+	}
+	if len(chain) == 0 {
+		chain = append(chain, "google")
+	}
+	if c.Fallback.Active() {
+		chain = append(chain, "apple")
+	}
+	attrs = append(attrs, "chain", strings.Join(chain, " > "))
+	for _, s := range streamers {
+		if s.STTProvider != "" {
+			attrs = append(attrs, "room_"+s.Name, s.PrimaryProvider(c))
 		}
 	}
 	slog.Info("STT setup", attrs...)
+}
+
+// googleUsable reports whether Google STT can be used: its credentials file is
+// configured (stt.credentials or $GOOGLE_APPLICATION_CREDENTIALS) and readable.
+func googleUsable(c config.STTConfig) (bool, string) {
+	path := os.Getenv("GOOGLE_APPLICATION_CREDENTIALS")
+	if path == "" {
+		path = c.Credentials
+	}
+	if path == "" {
+		return false, "no Google credentials configured"
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return false, "Google credentials unreadable: " + err.Error()
+	}
+	f.Close()
+	return true, ""
 }

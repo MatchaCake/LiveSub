@@ -60,3 +60,55 @@ func TestDeepSeekProviderConfig(t *testing.T) {
 		t.Fatal("default provider must be google")
 	}
 }
+
+func TestPerRoomProviderAndFillerConfig(t *testing.T) {
+	dir := t.TempDir()
+	p := dir + "/config.yaml"
+	if err := os.WriteFile(p, []byte(`
+stt:
+    provider: deepseek
+    deepseek:
+        google_fallback: false
+        balance_probe_sec: 900
+    filler_filter:
+        enabled: false
+        extra: [よいしょ]
+streamers:
+    - name: sing
+      room_id: 1
+      stt_provider: Google
+    - name: talk
+      room_id: 2
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := c.Streamers[0].PrimaryProvider(c.STT); got != "google" {
+		t.Fatalf("pinned room = %q", got)
+	}
+	if got := c.Streamers[1].PrimaryProvider(c.STT); got != "deepseek" {
+		t.Fatalf("unpinned room = %q", got)
+	}
+	if c.STT.DeepSeek.UseGoogleFallback() || c.STT.DeepSeek.BalanceProbeSec != 900 {
+		t.Fatalf("deepseek = %+v", c.STT.DeepSeek)
+	}
+	if c.STT.FillerFilter.On() || len(c.STT.FillerFilter.Extra) != 1 {
+		t.Fatalf("filler = %+v", c.STT.FillerFilter)
+	}
+	// Defaults: Google fallback and filler filter on.
+	var d STTConfig
+	if !d.DeepSeek.UseGoogleFallback() || !d.FillerFilter.On() {
+		t.Fatal("defaults")
+	}
+	// Survives a save (the panel saves the whole config).
+	if err := Save(p, c); err != nil {
+		t.Fatal(err)
+	}
+	c2, err := Load(p)
+	if err != nil || c2.Streamers[0].STTProvider != "Google" || c2.STT.FillerFilter.On() || c2.STT.DeepSeek.UseGoogleFallback() {
+		t.Fatalf("after save: %+v %v", c2, err)
+	}
+}

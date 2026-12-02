@@ -1,7 +1,7 @@
 # CLAUDE.md — LiveSub
 
 ## Overview
-Real-time Bilibili live stream translator. One Docker container per streamer. Captures audio via ffmpeg, transcribes with DeepSeek ASR (primary since 2026-12-02; Google Cloud STT one config line away, Apple on-device as backup), translates to multiple languages with Gemini, sends translated danmaku to Bilibili via bot pool. Web control panel with multi-user auth.
+Real-time Bilibili live stream translator. One Docker container per streamer. Captures audio via ffmpeg, transcribes with DeepSeek ASR (primary since 2026-12-02; Google Cloud STT stands in while DeepSeek is down and is one config line away, Apple on-device as last backup), translates to multiple languages with Gemini, sends translated danmaku to Bilibili via bot pool. Web control panel with multi-user auth.
 
 ## Module
 `github.com/christian-lee/livesub`
@@ -29,9 +29,10 @@ Bot Pool:
 - `cmd/livesub/main.go` — Pipeline orchestration, hot reload, stream lifecycle
 - `internal/agent/` — Agent pipeline (STT → translate → submit)
 - `internal/bot/` — Bot interface, BilibiliBot, Pool (uses `github.com/MatchaCake/bilibili_dm_lib`)
-- `internal/controller/` — Translation routing, ordered sender, pause control
+- `internal/controller/` — Translation routing, ordered sender, pause control; `junk.go` / `filler.go` line filters
 - `internal/audio/` — ffmpeg capture (`capture.go`), Bilibili stream URL fetch (`bilibili.go`)
-- `internal/stt/` — `deepseek.go` DeepSeek ASR primary (whole-file API) + `segmenter.go` (cuts live audio at pauses); `google.go` Google Cloud STT streaming client; `apple.go` backup recognizer client, `failover.go` switch policy + Google probe
+- `internal/stt/` — `deepseek.go` DeepSeek ASR primary (whole-file API, balance query) + `segmenter.go` (cuts live audio at pauses); `google.go` Google Cloud STT streaming client; `apple.go` backup recognizer client, `failover.go` switch policy + Google probe
+- `internal/agent/stt_loop.go` — recognizer chain DeepSeek → Google → Apple (switching, probing, graceful hand-over)
 - `tools/apple-stt-server/` — the backup recognizer service on the Mac mini (Swift + node front, own README)
 - `cmd/sttbench/` — compare recognizers on recorded audio (`bench`, providers google/apple/deepseek), show DeepSeek segmentation offline (`segments`), rehearse failover (`drill`); never touches Bilibili
 - `internal/translate/` — Gemini translation client (target lang per-call)
@@ -164,8 +165,8 @@ the room as a subtitle. Viewers see subtitles stop for five minutes.
 (`POST https://api.deepseek.com/v1/tools/asr`, docs https://api-docs.deepseek.com/guides/asr/).
 Note: https://api-docs.deepseek.com/api/tts/ is the opposite direction (text → speech) and is
 not used. Google's credentials stay in the config; **switch back = `provider: google`**. Both
-are read when a stream starts (a running stream keeps its recognizer). The Apple backup and
-the failover policy below apply unchanged to whichever is primary.
+are read when a stream starts (a running stream keeps its recognizer). With DeepSeek primary,
+Google stands in while DeepSeek is down and Apple is the last backup (see "STT recognizer chain").
 
 ```yaml
 stt:
@@ -174,7 +175,12 @@ stt:
     deepseek:
         api_key_file: deepseek-api-key # relative to the config; root 0600 on the NAS. Else $DEEPSEEK_API_KEY
         # max_segment_sec: 15   pause_ms: 500   timeout_sec: 10   max_inflight: 2   fail_after: 3  (defaults)
+        # google_fallback: true   balance_probe_sec: 600                                       (defaults)
+    # filler_filter: { enabled: true, extra: [], keep: [] }                                    (defaults)
     fallback: { … apple, unchanged … }
+streamers:
+    - name: …
+      # stt_provider: google   # pin this room's recognizer (e.g. lots of singing); empty = stt.provider
 ```
 
 The API is **not streaming**: one request = one whole WAV (≤ 120 s, ≤ 8 MiB) → full transcript,
@@ -192,15 +198,14 @@ uploaded on its own:
 - Bounded: 10 s per request, 1 retry (429/5xx/connection errors only, never after a timeout),
   ≤ 2 requests in flight per stream, > 3 waiting segments → the oldest is dropped (WARN
   `DeepSeek ASR too slow, dropped a segment`). Results are emitted in audio order.
-- Failure → failover: 3 failed segments in a row (1 if none succeeded yet in this stream), or
-  401/402/403 (bad key / **no balance**: `Insufficient Balance`) end the stream with an error that
-  counts like a failed Google stream, so the Apple backup takes over after the usual run; the
-  prober sends 1 s of silence to DeepSeek every 60 s (billed as 1 s) and 2 good probes switch back.
-  **When the balance runs out, streams go to the Apple backup, not to Google** — top up, or set
-  `provider: google`.
+- Failure → failover: 3 failed segments in a row (1 if none succeeded yet in this stream) end the
+  stream with an error that counts like a failed Google stream; 401/402/403 (bad key / **no
+  balance**: `Insufficient Balance`) switch **at once** (no failure run). Where to: see "STT
+  recognizer chain" below — Google first, then the Apple backup.
 - Results carry the streamer's `source_lang` (like the backup). DeepSeek writes Chinese when the
-  streamer speaks Chinese (thanks to viewers, mixed zh/ja clips) and renders some laughs /
-  exclamations as 哈哈 / 啊 — they go through translation like any line.
+  streamer speaks Chinese (thanks to viewers, mixed zh/ja clips) — and sometimes for Japanese
+  audio (「哦，对。」 for 「あ、そう」, measured 2026-12-02). Laughs / exclamations come back as
+  哈哈 / 啊 / えー lines: dropped by the filler filter (below).
 - Key: only from `api_key_file` / `$DEEPSEEK_API_KEY`, sent only in the Authorization header;
   errors carry status + DeepSeek's message, never the key; audio is never logged.
 - Startup logs `STT setup primary=deepseek effective=deepseek key=ok backup_enabled=true`; each
@@ -233,6 +238,73 @@ Rehearse / compare: `sttbench segments -pcm a.pcm` (offline, free) shows the cut
 `sttbench bench -pcm a.pcm -providers deepseek[,google,apple] -deepseek-key-file …` runs the real
 client at real-time pace (billed).
 
+## STT recognizer chain: DeepSeek → Google → Apple (2026-12-02)
+
+With `provider: deepseek` a stream uses, in this order, the first recognizer that works:
+**DeepSeek → Google → Apple backup**. Google is in the chain when its credentials file
+(`stt.credentials` / `$GOOGLE_APPLICATION_CREDENTIALS`) is readable and `stt.deepseek.google_fallback`
+is not `false`; Apple when `stt.fallback` is active. With `provider: google` (or a room pinned to
+google) it is **Google → Apple**, exactly as before. Code: `internal/agent/stt_loop.go` (`runTiers`:
+each tier is the old reconnect loop; while a tier is down the tier below runs and the tier is probed).
+
+- **Leaving DeepSeek:** no balance (402) or key refused (401/403) → at once; otherwise the usual run
+  (3 failed streams spanning ≥ 20 s, or failing for ≥ 60 s with ≥ 2 failures). **Leaving Google**
+  (when it is standing in): the same rule → Apple. Apple failing → back to retrying the tier above
+  it, Apple left alone for 120 s (unchanged).
+- **Coming back:** the tier that was left is probed in the background — DeepSeek 1 s of silence
+  every 60 s, 2 good probes; Google 0.5 s of silence every 60 s, 2 good probes. **No balance:**
+  probed every **10 min** (`balance_probe_sec`), and first with the free `GET /user/balance`: no ASR
+  request (no 402 in DeepSeek's logs, nothing billed) until `is_available` is true; then one good
+  ASR probe switches back. While DeepSeek is down and Google is standing in, Google can itself fall to
+  Apple and come back; DeepSeek recovering ends whichever is running.
+- **No lost lines:** the running stream is ended by closing its audio view — the recognizer sees the
+  end of its audio and flushes (Google: finals for what it heard; Apple: `end`), and only then the
+  next one starts. A stream that does not end within 10 s (`stopGrace`) is cancelled. The prober,
+  the stop watcher and the merged stop channel all end with the tier (`TestTierSwitchingLeaksNoGoroutines`).
+- **Logs — one line per switch** (WARN): `STT switched recognizer name=… from=deepseek to=google
+  reason="no balance (HTTP 402)" last_err=…`, `… from=google to=apple reason="3 failures in a row"`,
+  `… from=google to=deepseek reason="deepseek recovered" after=…`. Probes: INFO `STT probe failed,
+  staying on the lower recognizer recognizer=deepseek err="balance still used up" next_probe=10m0s`.
+  Startup: `STT setup … google_secondary=true chain="deepseek > google > apple"` (+ `room_<name>=google`
+  for pinned rooms); each stream `STT secondary configured provider=google behind=deepseek`.
+- Cost of standing in: Google ≈ $2 per stream-hour while it runs (its old price) — only while DeepSeek
+  is down.
+
+**Per-room recognizer:** `streamers[].stt_provider: google|deepseek` overrides `stt.provider` for that
+room (read when the room goes live). For rooms that sing a lot — DeepSeek is worse than Google at
+singing (47 % vs 37 % divergence on the 2026-12-02 sample). No room has one by default. It is a
+config.yaml-only setting: the panel's streamer form does not show it, and saving that form keeps it.
+
+**Balance alert** (Mac mini, not LiveSub): launchd `com.matchacake.livesub-deepseek-balance` runs
+`~/worker-runs/bin/jobs/livesub-deepseek-balance.py` hourly (through `quiet-job.py`). It reads the key
+from the Mac keychain (`-a happyclaw -s livesub-deepseek-api-key`; keep it the same as the NAS key
+file), asks `GET https://api.deepseek.com/user/balance` (free), and messages the **ops alert bot**
+(via `notify-report.py`, `NOTIFY_SERVICES=chris-ops-alert-telegram-bot`): below **¥10** (≈ 25
+stream-hours at ¥0.4) once, then at most once a day, reset when the balance is back above; used up →
+one message, and one more when LiveSub has really switched a room away for lack of balance (it greps
+the NAS log for the switch line over `ssh nas-admin`); key refused or 6 h of failed checks → once a
+day. `--dry-run`, `--test`; threshold `--threshold` / `$LIVESUB_DS_THRESHOLD`. State
+`~/Library/Application Support/livesub-deepseek-balance/state.json`, log
+`~/Library/Logs/livesub-deepseek-balance/check.log`. Stop: `launchctl bootout gui/$(id -u)/com.matchacake.livesub-deepseek-balance`.
+
+**Filler filter** (`internal/controller/filler.go`, DeepSeek results only): a DeepSeek line that is
+*nothing but* fillers / laughter is dropped before translation (log `skipping junk STT reason="filler
+only"`). After removing punctuation, spaces, ー/〜 and small っ (katakana folded to hiragana): built-in
+fillers ja あ え お ん わ へ ほ ふ は ひ (alone or repeated only — combined they spell words: あお, えん,
+あほ), うん えと ええと あのう へえ はあ ふう わあ おや あら; zh 啊 嗯 呃 额 哦 噢 喔 唔 哇 呀 诶 欸 哎 唉 哈
+呵 嘿 嘻 哼 啦 哎呀 哎哟 嗯哼; en ah oh uh um hm hmm mm eh ha heh — or several of them (うんうん, 啊哈哈);
+laughter あはは/えへへ/うふふ/ははは; う/ら/w repeated (ううう, ららら, www). Never: はい, ううん, いや, よいしょ,
+あの, まあ, 好, 对对对, 何何, ママママ — any line with one real word in it is kept whole.
+Config `stt.filler_filter`: `enabled: false` turns it off; `extra: [よいしょ]` adds words; `keep: [うん]`
+takes built-ins out. Read when a room goes live. Google results never go through it (Google does not
+write laughs out, and had no such filter); nor do Apple backup results.
+Replay 2026-12-02: on 74,817 real source lines (134 transcripts, Google era) it would drop 309
+(0.41 %): うん 106 (all sent as 「嗯。」), え 25, あー 22, は 22, えーっと 18, あ 16, えー 14 … laughs, ららら;
+no line with content (checked every distinct line). An earlier version also dropped 对对对 / 何 何？ /
+ママ ママ — the "repeated character" rule is now limited to filler kana, う, ら, w. DeepSeek's own lines:
+on 10 short segments (≤ 2.6 s) laughter and noise came back as **empty text** (already skipped); in
+its whole-file transcripts 23 of 266 clauses were pure fillers (啊, 嘿嘿嘿, 哈哈哈哈哈, うん, あ …).
+
 ## STT backup: Apple on-device recognizer (2026-11-30)
 
 The primary is Google or (since 2026-12-02) DeepSeek; below, "Google" means whichever is primary.
@@ -259,7 +331,8 @@ Switching (`internal/agent/stt_loop.go`, policy in `internal/stt/failover.go`):
   of fast 429/503s is not an outage), or Google failing for **≥ 60 s** with ≥ 2 failures.
   305 s rotations, language-lock rebuilds and a stream that ran > 1 min count as healthy;
   failures while every output is paused / `Audio Timeout` don't count. Logged WARN
-  `primary STT unavailable, switching to backup recognizer primary=…` (before 2026-12-02: `Google STT unavailable…`).
+  `STT switched recognizer from=google to=apple reason=…` (until 2026-12-02 `primary STT unavailable,
+  switching to backup recognizer`; before that `Google STT unavailable…`).
 - Google unreachable used to hang silently: the client library waits for a connection
   (default timeout 5000 s), so `StreamingRecognize` never returned and nothing reconnected.
   Now a stream that does not open within 15 s, or whose audio `Send` blocks for 20 s (dead
@@ -269,10 +342,10 @@ Switching (`internal/agent/stt_loop.go`, policy in `internal/stt/failover.go`):
   can never take audio meant for the next stream.
 - While on the backup a prober opens a real Google stream with 0.5 s of silence every 60 s;
   **2 good probes in a row** end the backup stream gracefully (finals flushed) and Google
-  resumes: WARN `primary STT recovered, switching back from backup recognizer`. (DeepSeek primary: the probe
-  is 1 s of silence sent to the ASR API.)
+  resumes: WARN `STT switched recognizer from=apple to=google reason="google recovered"`. (DeepSeek: see
+  the recognizer chain above.)
 - Backup unreachable (Mac mini off/rebooting, wrong secret …): ERROR `backup STT failed, going
-  back to retrying the primary`; the loop retries Google exactly as without a backup and leaves the
+  back to retrying the recognizer above it`; the loop retries Google exactly as without a backup and leaves the
   backup alone for 120 s. The pipeline never stops because of the backup.
 - Backup results: one language only (the streamer's `source_lang`; no `alt_langs`, so no
   language lock), confidence 0, lowercase language code like Google (`ja-jp`). Backup streams

@@ -116,7 +116,7 @@ func TestDeepSeekNormalInOrder(t *testing.T) {
 		t.Fatalf("results %q", got)
 	}
 	for _, r := range rs {
-		if !r.IsFinal || r.Language != "ja-jp" || r.End == 0 {
+		if !r.IsFinal || r.Language != "ja-jp" || r.End == 0 || r.Provider != "deepseek" {
 			t.Fatalf("bad result %+v", r)
 		}
 	}
@@ -151,7 +151,7 @@ func TestDeepSeekNoBalanceEndsStream(t *testing.T) {
 	})
 	defer stop()
 	_, err := dsCollect(t, d, bytes.NewReader(bursts(sec, sec, sec, sec)), 10*time.Second)
-	if !errors.Is(err, ErrDeepSeekAuth) || !strings.Contains(err.Error(), "Insufficient Balance") {
+	if !errors.Is(err, ErrDeepSeekAuth) || !errors.Is(err, ErrDeepSeekNoBalance) || !IsNoBalance(err) || !strings.Contains(err.Error(), "Insufficient Balance") {
 		t.Fatalf("err = %v", err)
 	}
 	if strings.Contains(err.Error(), testKey) {
@@ -161,7 +161,7 @@ func TestDeepSeekNoBalanceEndsStream(t *testing.T) {
 		t.Fatalf("%d requests after a 402", n)
 	}
 	d.APIKey = "wrong"
-	if _, err := dsCollect(t, d, bytes.NewReader(bursts(sec)), 10*time.Second); !errors.Is(err, ErrDeepSeekAuth) || strings.Contains(err.Error(), "wrong") {
+	if _, err := dsCollect(t, d, bytes.NewReader(bursts(sec)), 10*time.Second); !errors.Is(err, ErrDeepSeekAuth) || IsNoBalance(err) || strings.Contains(err.Error(), "wrong") {
 		t.Fatalf("401: %v", err)
 	}
 }

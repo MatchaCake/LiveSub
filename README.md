@@ -9,7 +9,7 @@ Real-time live stream translator — captures audio, transcribes with DeepSeek A
 - **Multi-stream** — Translate N live rooms simultaneously with shared worker pool
 - **Multi-output** — Per-streamer outputs: different languages, rooms, bots, prefix/suffix per output
 - **Live detection** — Auto-starts/stops translation when streamers go live (30s polling)
-- **Real-time STT** — DeepSeek ASR (default on the NAS since 2026-12-02: live audio cut at pauses, one request per utterance) or Google Cloud Speech-to-Text streaming (`stt.provider`), with auto-reconnect, backoff and an Apple on-device backup recognizer
+- **Real-time STT** — DeepSeek ASR (default on the NAS since 2026-12-02: live audio cut at pauses, one request per utterance) or Google Cloud Speech-to-Text streaming (`stt.provider`, or per room `stt_provider`), with auto-reconnect and backoff. While DeepSeek is down (no balance, key refused, failing) Google stands in; the Apple on-device recognizer is the last backup. DeepSeek lines that are only fillers / laughter (哈哈, 啊, えー, うん) are not translated
 - **AI translation** — Gemini 2.5 Flash-Lite for fast, context-aware translation with language detection
 - **Multi-account danmaku** — Bot pool with per-output account assignment and round-robin delivery
 - **Danmaku commands** — `/off` `/on` `/list` `/help` commands in live room with UID whitelist
@@ -83,6 +83,9 @@ stt:
   credentials: "google-credentials.json"   # Google (relative to config dir); kept for switching back
   deepseek:
     api_key_file: "deepseek-api-key"       # 0600, relative to config dir (or env DEEPSEEK_API_KEY)
+    # google_fallback: true                # DeepSeek down → Google (if credentials readable) → Apple
+    # balance_probe_sec: 600               # out of balance: check (free balance API) this rarely
+  # filler_filter: { enabled: true, extra: [], keep: [] }   # drop filler-only DeepSeek lines
 
 translation:
   api_key: "your-gemini-api-key"
@@ -99,6 +102,7 @@ streamers:
     room_id: 12345
     source_lang: "ja-JP"
     alt_langs: ["en-US"]
+    # stt_provider: google                 # this room only (e.g. lots of singing); empty = stt.provider
     outputs:
       - name: "中文翻译"
         target_lang: "zh-CN"

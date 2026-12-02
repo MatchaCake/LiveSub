@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -1285,11 +1286,21 @@ func (s *Server) handleAdminStreamers(w http.ResponseWriter, r *http.Request) {
 		jsonOK(w, streamers)
 
 	case "POST":
-		var req config.StreamerConfig
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+		if err != nil {
 			http.Error(w, `{"error":"invalid json"}`, 400)
 			return
 		}
+		var req config.StreamerConfig
+		if err := json.Unmarshal(body, &req); err != nil {
+			http.Error(w, `{"error":"invalid json"}`, 400)
+			return
+		}
+		// The panel's form does not know stt_provider (set in config.yaml):
+		// an edit that does not mention it keeps the room's current value.
+		var keys map[string]json.RawMessage
+		_ = json.Unmarshal(body, &keys)
+		_, sentProvider := keys["stt_provider"]
 		if req.Name == "" || req.RoomID == 0 {
 			http.Error(w, `{"error":"name and room_id required"}`, 400)
 			return
@@ -1306,6 +1317,9 @@ func (s *Server) handleAdminStreamers(w http.ResponseWriter, r *http.Request) {
 		found := false
 		for i, sc := range s.cfg.Streamers {
 			if sc.Name == req.Name {
+				if !sentProvider {
+					req.STTProvider = sc.STTProvider
+				}
 				s.cfg.Streamers[i] = req
 				found = true
 				break

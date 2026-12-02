@@ -340,7 +340,10 @@ Type these into the Bilibili live chat:
 #### Subtitles suddenly less accurate / names not recognized
 
 - Speech recognition now uses DeepSeek by default (since 2026-12-02; the admin can switch back to Google with one config line). DeepSeek emits a line once the speaker pauses, about 1 s later than Google, but lines are shorter so the overall delay feels the same; singing is worse than Google, Chinese mixed into Japanese is better
-- When the primary recognizer (DeepSeek or Google) fails, or the DeepSeek balance runs out, LiveSub switches to a backup recognizer (Apple's on-device recognition on the Mac mini) and switches back when Google recovers — nothing to do
+- When DeepSeek fails, its key is refused or its balance runs out, LiveSub switches to Google first, and to the backup recognizer (Apple's on-device recognition on the Mac mini) only if Google is down too; it switches back to DeepSeek by itself (after a top-up within about 10 minutes) — nothing to do
+- When the balance gets low (below ¥10) the ops alert bot sends a reminder, at most once a day
+- A room that sings a lot can be pinned to Google by the admin (`stt_provider: google` under that streamer in the config)
+- DeepSeek lines that are nothing but fillers or laughter (哈哈, 啊, えー, うん …) are no longer translated or sent; short lines with content are
 - The backup only recognizes the streamer's main language; normal talk is readable, but names, superchat name reading, singing and noisy scenes are worse than Google
 - The backup is off by default and enabled by the admin in the config; when the Mac mini is off there is no backup and subtitles wait for the primary as before
 

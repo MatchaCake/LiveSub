@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"io"
+	"sync"
 )
 
 // audioPump is the only reader of the pipeline's audio. Recognizer streams
@@ -55,10 +56,12 @@ func (p *audioPump) reader() *streamReader {
 type streamReader struct {
 	p    *audioPump
 	done chan struct{}
+	once sync.Once
 	rest []byte // part of a chunk not yet returned
 }
 
-func (s *streamReader) close() { close(s.done) }
+// close ends the view (safe to call more than once, from any goroutine).
+func (s *streamReader) close() { s.once.Do(func() { close(s.done) }) }
 
 func (s *streamReader) Read(b []byte) (int, error) {
 	if len(s.rest) == 0 {

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	stream "github.com/MatchaCake/bilibili_stream_lib"
@@ -38,6 +39,19 @@ type Agent struct {
 	minBackoff time.Duration
 	// healthyRun: a stream that ran this long was healthy (0 = 1 min); shortened in tests.
 	healthyRun time.Duration
+
+	// secondary is Google behind a DeepSeek primary (nil = none): DeepSeek down
+	// → Google; Google down too → the Apple backup. See runSTT.
+	secondary *sttTier
+	// failoverPolicy is the switch policy for every tier (from stt.fallback).
+	failoverPolicy stt.FailoverPolicy
+	// balanceOK checks the DeepSeek balance (free) before a probe while the
+	// primary is down for lack of balance; nil = probe directly.
+	balanceOK func(ctx context.Context) (bool, error)
+	// active is the recognizer of the current stream (for logs).
+	active atomic.Value
+	// fillers drops filler-only DeepSeek lines before translation (nil = off).
+	fillers *controller.FillerFilter
 }
 
 // primaryRecognizer is the part of *stt.GoogleSTT / *stt.DeepSeekSTT the pipeline uses.
@@ -103,12 +117,51 @@ func (a *Agent) UseDeepSeek(dc config.STTDeepSeekConfig, key string) *Agent {
 		defer cancel()
 		return stt.ProbeDeepSeek(ctx, mk())
 	}
+	a.failoverPolicy.BalanceProbeInterval = sec(dc.BalanceProbeSec)
+	a.balanceOK = func(ctx context.Context) (bool, error) {
+		ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		b, err := stt.GetDeepSeekBalance(ctx, deepSeekHTTP, dc.BalanceURL, key)
+		return b.Available, err
+	}
 	url := dc.URL
 	if url == "" {
 		url = stt.DeepSeekASRURL
 	}
 	slog.Info("STT primary configured", "name", sc.Name, "provider", "deepseek", "url", url,
 		"max_segment_sec", dc.MaxSegmentSec, "lang", sc.SourceLang)
+	return a
+}
+
+// WithGoogleSecondary puts Google behind a DeepSeek primary: while DeepSeek is
+// down (no balance, key refused, failing) subtitles come from Google, and only
+// if Google is down too from the Apple backup. No-op unless the primary is
+// DeepSeek. opts are extra Google client options (nil = none).
+func (a *Agent) WithGoogleSecondary(opts func() []option.ClientOption) *Agent {
+	if a.primaryName() != "deepseek" {
+		return a
+	}
+	if opts == nil {
+		opts = func() []option.ClientOption { return nil }
+	}
+	sc := a.streamer
+	a.secondary = &sttTier{
+		name: "google",
+		newClient: func(ctx context.Context) (primaryRecognizer, error) {
+			return stt.NewGoogleSTT(ctx, sc.SourceLang, sc.AltLangs, opts()...)
+		},
+		probe: func(ctx context.Context) error {
+			return stt.ProbeGoogle(ctx, sc.SourceLang, sc.AltLangs, 15*time.Second, opts()...)
+		},
+	}
+	slog.Info("STT secondary configured", "name", sc.Name, "provider", "google", "behind", "deepseek")
+	return a
+}
+
+// WithFillerFilter drops DeepSeek lines that are nothing but fillers / laughter
+// (nil or a disabled filter = off).
+func (a *Agent) WithFillerFilter(f *controller.FillerFilter) *Agent {
+	a.fillers = f
 	return a
 }
 
@@ -151,14 +204,16 @@ func (a *Agent) WithFallback(fb config.STTFallbackConfig, secret string) *Agent 
 		Fast:     !fb.SlowFinals,
 		Segment:  sec(fb.SegmentSec),
 	}
-	a.failover = stt.NewFailover(stt.FailoverPolicy{
-		FailThreshold:  fb.FailThreshold,
-		FailMin:        sec(fb.FailMinSec),
-		FailWindow:     sec(fb.FailWindowSec),
-		ProbeInterval:  sec(fb.ProbeIntervalSec),
-		RecoverAfter:   fb.RecoverAfter,
-		BackupCooldown: sec(fb.BackupCooldownSec),
-	})
+	a.failoverPolicy = stt.FailoverPolicy{
+		FailThreshold:        fb.FailThreshold,
+		FailMin:              sec(fb.FailMinSec),
+		FailWindow:           sec(fb.FailWindowSec),
+		ProbeInterval:        sec(fb.ProbeIntervalSec),
+		RecoverAfter:         fb.RecoverAfter,
+		BackupCooldown:       sec(fb.BackupCooldownSec),
+		BalanceProbeInterval: a.failoverPolicy.BalanceProbeInterval, // set by UseDeepSeek
+	}
+	a.failover = stt.NewFailover(a.failoverPolicy)
 	slog.Info("STT backup configured", "name", a.streamer.Name, "provider", "apple", "url", fb.URL,
 		"engine", fb.Engine, "lang", a.streamer.SourceLang)
 	return a
@@ -268,6 +323,12 @@ func (a *Agent) runPipeline(ctx context.Context) error {
 		text, reason, junk := controller.JunkSource(result.Text)
 		if junk {
 			slog.Info("skipping junk STT", "name", sc.Name, "reason", reason, "text", result.Text)
+			continue
+		}
+		// DeepSeek writes laughs / exclamations out as lines of their own
+		// (哈哈, 啊, えー, うん): not worth a translation or a danmaku.
+		if result.Provider == "deepseek" && a.fillers.Filler(text) {
+			slog.Info("skipping junk STT", "name", sc.Name, "reason", "filler only", "text", result.Text)
 			continue
 		}
 

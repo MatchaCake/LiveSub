@@ -133,6 +133,9 @@ type StreamResult struct {
 	// End is where the result ends in the audio, measured from the start of the
 	// stream (Google: result_end_time; Apple: audio time range). 0 if unknown.
 	End time.Duration
+	// Provider is the recognizer that produced the result when it matters to
+	// the pipeline ("deepseek": its filler-only lines are dropped); "" otherwise.
+	Provider string
 }
 
 // Stream starts a streaming recognition session.

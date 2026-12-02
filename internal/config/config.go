@@ -25,6 +25,19 @@ type StreamerConfig struct {
 	AltLangs    []string       `yaml:"alt_langs" json:"alt_langs"`
 	Outputs     []OutputConfig `yaml:"outputs" json:"outputs"`
 	CommandUIDs []int64        `yaml:"command_uids" json:"command_uids"` // UIDs allowed to send commands via danmaku
+	// STTProvider pins this room's primary recognizer ("google" | "deepseek");
+	// empty = the global stt.provider. E.g. a room that sings a lot: google.
+	// Read when the room goes live.
+	STTProvider string `yaml:"stt_provider,omitempty" json:"stt_provider,omitempty"`
+}
+
+// PrimaryProvider is the room's primary recognizer: its stt_provider, else the
+// global one.
+func (s StreamerConfig) PrimaryProvider(global STTConfig) string {
+	if p := strings.ToLower(strings.TrimSpace(s.STTProvider)); p != "" {
+		return p
+	}
+	return global.PrimaryProvider()
 }
 
 type STTConfig struct {
@@ -36,6 +49,9 @@ type STTConfig struct {
 	// DeepSeek configures provider "deepseek" (DeepSeek ASR, not streaming;
 	// see internal/stt/deepseek.go).
 	DeepSeek STTDeepSeekConfig `yaml:"deepseek,omitempty" json:"-"`
+	// FillerFilter drops DeepSeek lines that are only fillers / laughter
+	// (「哈哈」「啊」「えー」「うん」…) before translation. On unless enabled: false.
+	FillerFilter FillerFilterConfig `yaml:"filler_filter,omitempty" json:"-"`
 	// Fallback is the backup recognizer used while Google is unavailable
 	// (internal/stt Failover). Off unless fallback.enabled is true. Read when a
 	// pipeline starts, like alt_langs: hot reload does not reach a running stream.
@@ -77,7 +93,27 @@ type STTDeepSeekConfig struct {
 	TimeoutSec    int    `yaml:"timeout_sec,omitempty"`     // per request (default 10)
 	MaxInflight   int    `yaml:"max_inflight,omitempty"`    // concurrent requests per stream (default 2)
 	FailAfter     int    `yaml:"fail_after,omitempty"`      // failed segments in a row that end a stream (default 3)
+	// GoogleFallback: while DeepSeek is down, use Google (if its credentials are
+	// configured) before the Apple backup. Default true; false = straight to Apple.
+	GoogleFallback  *bool  `yaml:"google_fallback,omitempty"`
+	BalanceProbeSec int    `yaml:"balance_probe_sec,omitempty"` // while out of balance, check this rarely (default 600)
+	BalanceURL      string `yaml:"balance_url,omitempty"`       // default https://api.deepseek.com/user/balance
 }
+
+// UseGoogleFallback reports whether Google should stand in for DeepSeek.
+func (d STTDeepSeekConfig) UseGoogleFallback() bool {
+	return d.GoogleFallback == nil || *d.GoogleFallback
+}
+
+// FillerFilterConfig tunes the filler filter (internal/controller/filler.go).
+type FillerFilterConfig struct {
+	Enabled *bool    `yaml:"enabled,omitempty"` // default true
+	Extra   []string `yaml:"extra,omitempty"`   // more filler words (whole line made only of these is dropped)
+	Keep    []string `yaml:"keep,omitempty"`    // built-in words that should NOT count as filler
+}
+
+// On reports whether the filter is enabled (default true).
+func (f FillerFilterConfig) On() bool { return f.Enabled == nil || *f.Enabled }
 
 // ResolveKey returns the DeepSeek API key (api_key_file, else $DEEPSEEK_API_KEY).
 func (d STTDeepSeekConfig) ResolveKey() (string, error) {

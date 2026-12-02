@@ -25,6 +25,10 @@ type FailoverPolicy struct {
 	ProbeInterval  time.Duration // while on the backup, probe Google this often (default 60s)
 	RecoverAfter   int           // consecutive good probes that switch back to Google (default 2)
 	BackupCooldown time.Duration // after the backup failed, do not try it again for this long (default 2m)
+	// BalanceProbeInterval: while the primary is down for lack of balance
+	// (DeepSeek HTTP 402), probe it this rarely instead (default 10m): the
+	// balance only comes back when someone tops up.
+	BalanceProbeInterval time.Duration
 }
 
 func (p FailoverPolicy) withDefaults() FailoverPolicy {
@@ -46,6 +50,9 @@ func (p FailoverPolicy) withDefaults() FailoverPolicy {
 	if p.BackupCooldown <= 0 {
 		p.BackupCooldown = 2 * time.Minute
 	}
+	if p.BalanceProbeInterval <= 0 {
+		p.BalanceProbeInterval = 10 * time.Minute
+	}
 	return p
 }
 
@@ -59,7 +66,19 @@ type Failover struct {
 	failingSince time.Time // first failure of the current run
 	backupDown   time.Time // backup unusable until then
 	goodProbes   int
+	// down is set by MarkDown: the recognizer refused us outright (bad key,
+	// no balance) — switch at once instead of after a run of failures.
+	down DownReason
 }
+
+// DownReason says why a recognizer was marked down by MarkDown.
+type DownReason string
+
+const (
+	DownNone    DownReason = ""
+	DownAuth    DownReason = "auth"    // key refused (401/403)
+	DownBalance DownReason = "balance" // no balance left (402)
+)
 
 func NewFailover(p FailoverPolicy) *Failover {
 	return &Failover{p: p.withDefaults(), now: time.Now}
@@ -85,6 +104,38 @@ func (f *Failover) GoogleHealthy() {
 	defer f.mu.Unlock()
 	f.failures = 0
 	f.failingSince = time.Time{}
+	f.down = DownNone
+}
+
+// MarkDown records a refusal that retrying cannot fix (bad key, no balance):
+// ShouldUseBackup turns true at once (unless the backup is cooling down), and
+// stays so until a probe succeeds or a stream works again.
+func (f *Failover) MarkDown(r DownReason) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.down = r
+	if f.failures == 0 {
+		f.failingSince = f.now()
+		f.failures = 1
+	}
+}
+
+// Down reports the MarkDown reason (DownNone if none).
+func (f *Failover) Down() DownReason {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.down
+}
+
+// ProbeInterval is how long to wait before the next probe: the policy's
+// ProbeInterval, or BalanceProbeInterval while down for lack of balance.
+func (f *Failover) ProbeInterval() time.Duration {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.down == DownBalance {
+		return f.p.BalanceProbeInterval
+	}
+	return f.p.ProbeInterval
 }
 
 // Failures reports the current run of consecutive Google failures.
@@ -100,6 +151,9 @@ func (f *Failover) ShouldUseBackup() bool {
 	defer f.mu.Unlock()
 	if f.failures == 0 || f.now().Before(f.backupDown) {
 		return false
+	}
+	if f.down != DownNone {
+		return true
 	}
 	failing := f.now().Sub(f.failingSince)
 	if f.failures >= f.p.FailThreshold && failing >= f.p.FailMin {
@@ -124,8 +178,9 @@ func (f *Failover) BackupFailed() {
 }
 
 // ProbeResult records a Google probe and reports whether Google is considered
-// recovered (RecoverAfter good probes in a row). A recovery also clears the
-// failure run, so the next Google failure starts counting from zero.
+// recovered (RecoverAfter good probes in a row; one is enough after a balance
+// refusal, whose probe already checked the balance first). A recovery also
+// clears the failure run, so the next Google failure starts counting from zero.
 func (f *Failover) ProbeResult(ok bool) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -134,9 +189,15 @@ func (f *Failover) ProbeResult(ok bool) bool {
 		return false
 	}
 	f.goodProbes++
-	if f.goodProbes >= f.p.RecoverAfter {
+	need := f.p.RecoverAfter
+	if f.down == DownBalance {
+		need = 1
+	}
+	if f.goodProbes >= need {
 		f.failures = 0
 		f.failingSince = time.Time{}
+		f.down = DownNone
+		f.goodProbes = 0
 		return true
 	}
 	return false
