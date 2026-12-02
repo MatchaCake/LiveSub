@@ -95,14 +95,21 @@ func (a *Agent) runSTT(ctx context.Context, audio io.Reader, resultsCh chan<- st
 
 		if err == nil {
 			// Stream returned nil = audio reader EOF → ffmpeg died.
-			// Signal caller to restart the whole pipeline.
+			// Signal caller to restart the whole pipeline. The failover state
+			// outlives the pipeline: a stream that worked for a while must
+			// clear old failures here, or two transient errors hours apart
+			// would switch to the backup (DeepSeek streams never rotate, so
+			// the rotation reset below never happens for them).
+			if time.Since(streamStart) > a.healthyAfter() {
+				a.googleHealthy()
+			}
 			slog.Warn("STT stream returned nil (audio EOF), ending pipeline", "name", sc.Name)
 			return
 		}
 
 		// A stream that ran for a while was healthy — don't punish the next
 		// reconnect for long-past failures.
-		ranLong := time.Since(streamStart) > time.Minute
+		ranLong := time.Since(streamStart) > a.healthyAfter()
 		if ranLong {
 			sttBackoff = minBackoff
 		}
@@ -225,6 +232,15 @@ func (a *Agent) probeLoop(ctx context.Context, recovered chan struct{}) {
 			return
 		}
 	}
+}
+
+// healthyAfter: a stream that ran this long worked; its end does not continue
+// an earlier failure run (default 1 min, shortened in tests).
+func (a *Agent) healthyAfter() time.Duration {
+	if a.healthyRun > 0 {
+		return a.healthyRun
+	}
+	return time.Minute
 }
 
 func (a *Agent) googleHealthy() {

@@ -313,3 +313,19 @@ func TestProbeDeepSeek(t *testing.T) {
 		t.Fatalf("unreachable: %v", err)
 	}
 }
+
+// ffmpeg's pipe can end with "file already closed" instead of io.EOF: that is the
+// end of the audio (nil, pipeline restarts), not a recognizer failure.
+func TestDeepSeekAudioReadErrorIsEndOfAudio(t *testing.T) {
+	_, d, stop := newFake(t, nil)
+	defer stop()
+	r := io.MultiReader(bytes.NewReader(bursts(sec)), errReader{errors.New("read |0: file already closed")})
+	rs, err := dsCollect(t, d, r, 10*time.Second)
+	if err != nil || texts(rs) != "1500ms" {
+		t.Fatalf("results %q err %v", texts(rs), err)
+	}
+}
+
+type errReader struct{ err error }
+
+func (e errReader) Read([]byte) (int, error) { return 0, e.err }

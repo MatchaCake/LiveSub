@@ -36,6 +36,8 @@ type Agent struct {
 	newPrimary func(ctx context.Context) (primaryRecognizer, error)
 	// minBackoff is the first STT reconnect backoff (0 = 1s); shortened in tests.
 	minBackoff time.Duration
+	// healthyRun: a stream that ran this long was healthy (0 = 1 min); shortened in tests.
+	healthyRun time.Duration
 }
 
 // primaryRecognizer is the part of *stt.GoogleSTT / *stt.DeepSeekSTT the pipeline uses.

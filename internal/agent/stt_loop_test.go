@@ -389,3 +389,26 @@ func TestDeepSeekUnreachableNoBackupRecovers(t *testing.T) {
 		t.Fatalf("finals = %q", got)
 	}
 }
+
+// A healthy primary stream that ends at audio EOF (pipeline restart) clears the
+// failure run: old failures must not combine with a new one hours later.
+func TestHealthyStreamEndingAtEOFClearsFailures(t *testing.T) {
+	a := &Agent{streamer: config.StreamerConfig{Name: "t", SourceLang: "ja-JP"}, minBackoff: time.Millisecond, healthyRun: 50 * time.Millisecond}
+	a.failover = stt.NewFailover(stt.FailoverPolicy{})
+	a.failover.GoogleFailed() // an old transient failure
+	a.newPrimary = func(context.Context) (primaryRecognizer, error) { return &eofAfter{d: 100 * time.Millisecond}, nil }
+	a.runSTT(context.Background(), silence{}, make(chan stt.StreamResult, 1))
+	if n := a.failover.Failures(); n != 0 {
+		t.Fatalf("failures = %d after a healthy stream", n)
+	}
+}
+
+// eofAfter runs for d, then ends like audio EOF (nil).
+type eofAfter struct{ d time.Duration }
+
+func (e *eofAfter) SetLockThreshold(int) {}
+func (e *eofAfter) Close() error         { return nil }
+func (e *eofAfter) Stream(ctx context.Context, _ io.Reader, _ chan<- stt.StreamResult) error {
+	time.Sleep(e.d)
+	return nil
+}

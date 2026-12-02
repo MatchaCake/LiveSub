@@ -71,6 +71,9 @@ func (s *Segmenter) defaults() {
 	if s.MaxLen <= 0 {
 		s.MaxLen = 15 * time.Second
 	}
+	if s.MaxLen > 110*time.Second { // DeepSeek accepts at most 120 s per file
+		s.MaxLen = 110 * time.Second
+	}
 	if s.QuietFor <= 0 {
 		s.QuietFor = 500 * time.Millisecond
 	}

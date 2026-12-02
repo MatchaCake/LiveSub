@@ -282,7 +282,7 @@ type dsDone struct {
 func (d *DeepSeekSTT) Stream(ctx context.Context, audio io.Reader, results chan<- StreamResult) error {
 	sctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	inflight := orDefault(d.MaxInflight, 2)
+	inflight := max(orDefault(d.MaxInflight, 2), 1)
 	maxQueue := orDefault(d.MaxQueue, 3)
 	failAfter := orDefault(d.FailAfter, 3)
 	idle := d.IdleFlush
@@ -356,7 +356,6 @@ func (d *DeepSeekSTT) Stream(ctx context.Context, audio io.Reader, results chan<
 		anyOK     bool // a segment was recognized in this stream
 		lastErr   error
 		audioDone bool
-		audioErr  error
 		dropped   int
 	)
 	idleTimer := time.NewTimer(idle)
@@ -413,7 +412,7 @@ func (d *DeepSeekSTT) Stream(ctx context.Context, audio io.Reader, results chan<
 			}
 		}
 		if audioDone && running == 0 && len(queue) == 0 && emitSeq == nextSeq {
-			return audioErr
+			return nil
 		}
 		// Hand queued segments to free workers.
 		var jobsCh chan dsJob
@@ -452,8 +451,13 @@ func (d *DeepSeekSTT) Stream(ctx context.Context, audio io.Reader, results chan<
 			}
 			if c.err != nil {
 				audioDone = true
+				// Any read error is the end of the audio, as for Google and
+				// Apple: Stream returns nil and the pipeline restarts. (When
+				// ffmpeg exits its pipe can report "file already closed"
+				// instead of io.EOF; returning that as an error would count
+				// as a recognizer failure and retry forever on dead audio.)
 				if c.err != io.EOF {
-					audioErr = fmt.Errorf("audio: %w", c.err)
+					slog.Error("audio read error", "err", c.err)
 				}
 				if s, ok := seg.Flush(); ok {
 					enqueue(s)
