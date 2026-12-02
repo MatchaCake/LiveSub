@@ -97,3 +97,34 @@ func contains(s, sub string) bool {
 	}
 	return false
 }
+
+// The next probe is counted from the last one, not from a pipeline restart;
+// a recognizer that fails again soon after recovering is probed less often.
+func TestProbeTimingSurvivesRestartAndBacksOffFlaps(t *testing.T) {
+	now := time.Unix(1000, 0)
+	f := NewFailover(FailoverPolicy{ProbeInterval: time.Minute})
+	f.now = func() time.Time { return now }
+	f.GoogleFailed()
+	if !f.EnterBackup() {
+		t.Fatal("first entry not fresh")
+	}
+	now = now.Add(40 * time.Second) // pipeline restarts here
+	if f.EnterBackup() {
+		t.Fatal("re-entry after restart counted as a new outage")
+	}
+	if got := f.NextProbeIn(); got != 20*time.Second {
+		t.Fatalf("next probe in %s, want 20s", got)
+	}
+	f.ProbeResult(true)
+	f.ProbeResult(true) // recovered
+	now = now.Add(time.Minute)
+	f.GoogleFailed()
+	f.EnterBackup() // fails again within 5 min: a flap
+	if got := f.ProbeInterval(); got != 2*time.Minute {
+		t.Fatalf("interval after a flap = %s", got)
+	}
+	f.Reset()
+	if f.Failures() != 0 || f.ShouldUseBackup() {
+		t.Fatal("Reset")
+	}
+}

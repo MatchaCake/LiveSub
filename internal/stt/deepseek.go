@@ -502,12 +502,6 @@ func IsNoBalance(err error) bool {
 	return errors.As(err, &de) && de.Status == http.StatusPaymentRequired
 }
 
-// IsAuthRefused reports whether err is DeepSeek refusing the key (HTTP 401/403).
-func IsAuthRefused(err error) bool {
-	var de *deepSeekError
-	return errors.As(err, &de) && (de.Status == http.StatusUnauthorized || de.Status == http.StatusForbidden)
-}
-
 // DeepSeekBalanceURL is the official balance endpoint (free, not billed).
 const DeepSeekBalanceURL = "https://api.deepseek.com/user/balance"
 

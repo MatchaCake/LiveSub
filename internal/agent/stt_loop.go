@@ -42,7 +42,10 @@ func (a *Agent) tiers() []*sttTier {
 	if a.secondary == nil {
 		return []*sttTier{top}
 	}
-	if a.backup != nil && a.secondary.failover == nil {
+	if a.secondary.failover == nil {
+		// Always: without the Apple backup it just counts failures (no
+		// switching), so a Google that cannot start backs off and retries
+		// instead of ending the pipeline.
 		a.secondary.failover = stt.NewFailover(a.failoverPolicy)
 	}
 	return []*sttTier{top, a.secondary}
@@ -78,17 +81,13 @@ func (a *Agent) precheck(ctx context.Context, tiers []*sttTier) {
 	}
 	cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	ok, err := t.balanceOK(cctx)
-	switch {
-	case err == nil && !ok:
-		t.failover.MarkDown(stt.DownBalance)
-	case stt.IsAuthRefused(err):
-		t.failover.MarkDown(stt.DownAuth)
-	default:
+	// Only an explicit "not available" counts; an error (network, proxy,
+	// 401 on the balance path) leaves it to the first real request.
+	if ok, err := t.balanceOK(cctx); err != nil || ok {
 		return
 	}
-	slog.Warn("STT precheck: DeepSeek unusable, starting on the next recognizer", "name", a.streamer.Name,
-		"reason", downReason(t.failover, err), "err", err)
+	t.failover.MarkDown(stt.DownBalance)
+	slog.Warn("STT precheck: DeepSeek balance used up, starting on the next recognizer", "name", a.streamer.Name)
 }
 
 // runTiers runs tiers[0] (falling to tiers[1:] / the backup while it is down)
@@ -322,7 +321,12 @@ func streamOnce(ctx context.Context, stream func(context.Context, io.Reader) err
 // back (or stop closed).
 func (a *Agent) runLower(ctx context.Context, pump *audioPump, resultsCh chan<- stt.StreamResult, upper *sttTier, lower []*sttTier, stop <-chan struct{}, why error) (eof bool) {
 	f := upper.failover
-	f.EnterBackup()
+	if f.EnterBackup() && lower[0].failover != nil {
+		// A new outage of upper: give the tier below a clean start. Its
+		// failures from an earlier episode (still on Apple when upper came
+		// back) must not send this one straight past it.
+		lower[0].failover.Reset()
+	}
 	a.logSwitch(upper.name, lower[0].name, downReason(f, why), why)
 
 	pctx, stopProbe := context.WithCancel(ctx)
@@ -391,7 +395,7 @@ func (a *Agent) runBackup(ctx context.Context, pump *audioPump, resultsCh chan<-
 			slog.Error("backup STT failed, going back to retrying the recognizer above it", "name", sc.Name,
 				"recognizer", upper.name, "err", err, "retry_backup_after", f.Policy().BackupCooldown,
 				"on_backup", time.Since(started).Round(time.Second))
-			a.setActive(upper.name)
+			a.logSwitch("apple", upper.name, "apple backup failed (retrying "+upper.name+")", err)
 			return false
 		}
 	}
@@ -401,8 +405,9 @@ func (a *Agent) runBackup(ctx context.Context, pump *audioPump, resultsCh chan<-
 // balance) and closes recovered once its failover policy considers it back.
 func (a *Agent) probeLoop(ctx context.Context, t *sttTier, recovered chan struct{}) {
 	f := t.failover
+	skipped := 0
 	for {
-		timer := time.NewTimer(f.ProbeInterval())
+		timer := time.NewTimer(f.NextProbeIn())
 		select {
 		case <-ctx.Done():
 			timer.Stop()
@@ -410,18 +415,19 @@ func (a *Agent) probeLoop(ctx context.Context, t *sttTier, recovered chan struct
 		case <-timer.C:
 		}
 		var err error
-		if f.Down() == stt.DownBalance && t.balanceOK != nil {
-			// Free check first: no point paying for (and failing) a real
-			// request while the balance is still empty.
-			ok, berr := t.balanceOK(ctx)
-			switch {
-			case berr != nil:
-				err = fmt.Errorf("balance check: %w", berr)
-			case !ok:
+		if f.Down() == stt.DownBalance && t.balanceOK != nil && skipped < balanceSkipMax {
+			// Free check first: no point in a real request while the
+			// balance API says it is still empty. If the check itself
+			// fails, or once an hour anyway, the real probe decides (a 402
+			// is not billed) — a broken balance API must not keep us off
+			// DeepSeek for good.
+			if ok, berr := t.balanceOK(ctx); berr == nil && !ok {
 				err = errors.New("balance still used up")
+				skipped++
 			}
 		}
 		if err == nil {
+			skipped = 0
 			err = t.probe(ctx)
 			if stt.IsNoBalance(err) {
 				f.MarkDown(stt.DownBalance) // probe rarely from now on
@@ -443,11 +449,22 @@ func (a *Agent) probeLoop(ctx context.Context, t *sttTier, recovered chan struct
 	}
 }
 
-// logSwitch is THE line to grep for: which recognizer subtitles come from now and why.
+// balanceSkipMax: while out of balance, at most this many probes in a row are
+// answered by the free balance check alone (6 × 10 min: a real probe hourly).
+const balanceSkipMax = 5
+
+// logSwitch is THE line to grep for: which recognizer subtitles come from now
+// and why. After a pipeline restart the same route is taken again without a
+// real change: that is logged at Info, not as another switch.
 func (a *Agent) logSwitch(from, to, reason string, lastErr error, extra ...any) {
 	attrs := []any{"name", a.streamer.Name, "from", from, "to", to, "reason", reason}
 	if lastErr != nil {
 		attrs = append(attrs, "last_err", lastErr)
+	}
+	route := from + ">" + to
+	if prev, _ := a.lastSwitch.Swap(route).(string); prev == route {
+		slog.Info("STT still on the lower recognizer (pipeline restarted)", append(attrs, extra...)...)
+		return
 	}
 	slog.Warn("STT switched recognizer", append(attrs, extra...)...)
 }
@@ -456,7 +473,10 @@ func (a *Agent) logSwitch(from, to, reason string, lastErr error, extra ...any) 
 func downReason(f *stt.Failover, why error) string {
 	switch f.Down() {
 	case stt.DownBalance:
-		return "no balance (HTTP 402)"
+		if stt.IsNoBalance(why) {
+			return "no balance (HTTP 402)"
+		}
+		return "no balance (balance API: not available)"
 	case stt.DownAuth:
 		return "API key refused"
 	}

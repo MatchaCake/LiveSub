@@ -69,7 +69,18 @@ type Failover struct {
 	// down is set by MarkDown: the recognizer refused us outright (bad key,
 	// no balance) — switch at once instead of after a run of failures.
 	down DownReason
+	// lastProbe: when the current down period was entered or last probed.
+	// Survives pipeline restarts (the Failover lives on the Agent), so a
+	// restart does not push the next probe back by a whole interval.
+	lastProbe time.Time
+	// recoveredAt / flaps: a recognizer that fails again soon after coming
+	// back is probed less often (interval doubled per flap, up to 10 min).
+	recoveredAt time.Time
+	flaps       int
 }
+
+// flapWindow: failing again within this long after a recovery is a flap.
+const flapWindow = 5 * time.Minute
 
 // DownReason says why a recognizer was marked down by MarkDown.
 type DownReason string
@@ -105,6 +116,19 @@ func (f *Failover) GoogleHealthy() {
 	f.failures = 0
 	f.failingSince = time.Time{}
 	f.down = DownNone
+	f.lastProbe = time.Time{}
+}
+
+// Reset forgets a stale failure run (before a tier is tried again from the
+// start; e.g. Google left on the backup when DeepSeek came back hours ago).
+func (f *Failover) Reset() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.failures = 0
+	f.failingSince = time.Time{}
+	f.down = DownNone
+	f.lastProbe = time.Time{}
+	f.goodProbes = 0
 }
 
 // MarkDown records a refusal that retrying cannot fix (bad key, no balance):
@@ -127,15 +151,34 @@ func (f *Failover) Down() DownReason {
 	return f.down
 }
 
-// ProbeInterval is how long to wait before the next probe: the policy's
-// ProbeInterval, or BalanceProbeInterval while down for lack of balance.
+// ProbeInterval is the time between probes: BalanceProbeInterval while down
+// for lack of balance, else ProbeInterval doubled per recent flap (≤ 10 min).
 func (f *Failover) ProbeInterval() time.Duration {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	return f.intervalLocked()
+}
+
+func (f *Failover) intervalLocked() time.Duration {
 	if f.down == DownBalance {
 		return f.p.BalanceProbeInterval
 	}
-	return f.p.ProbeInterval
+	d := f.p.ProbeInterval
+	for i := 0; i < f.flaps && d < 10*time.Minute; i++ {
+		d *= 2
+	}
+	return min(d, max(10*time.Minute, f.p.ProbeInterval))
+}
+
+// NextProbeIn is how long until the next probe is due (0 = now), counted from
+// the last probe or the start of the down period — not from a pipeline restart.
+func (f *Failover) NextProbeIn() time.Duration {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.lastProbe.IsZero() {
+		return f.intervalLocked()
+	}
+	return max(0, f.intervalLocked()-f.now().Sub(f.lastProbe))
 }
 
 // Failures reports the current run of consecutive Google failures.
@@ -162,11 +205,23 @@ func (f *Failover) ShouldUseBackup() bool {
 	return f.failures >= 2 && failing >= f.p.FailWindow
 }
 
-// EnterBackup resets the probe count when a backup period starts.
-func (f *Failover) EnterBackup() {
+// EnterBackup starts (or, after a pipeline restart, continues) a down period.
+// It reports whether this is a new period (false = continued: the caller
+// should not announce the switch again).
+func (f *Failover) EnterBackup() (fresh bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if !f.lastProbe.IsZero() {
+		return false
+	}
 	f.goodProbes = 0
+	f.lastProbe = f.now()
+	if !f.recoveredAt.IsZero() && f.now().Sub(f.recoveredAt) < flapWindow {
+		f.flaps++
+	} else {
+		f.flaps = 0
+	}
+	return true
 }
 
 // BackupFailed records that the backup itself could not be used: the pipeline
@@ -184,6 +239,7 @@ func (f *Failover) BackupFailed() {
 func (f *Failover) ProbeResult(ok bool) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.lastProbe = f.now()
 	if !ok {
 		f.goodProbes = 0
 		return false
@@ -198,6 +254,8 @@ func (f *Failover) ProbeResult(ok bool) bool {
 		f.failingSince = time.Time{}
 		f.down = DownNone
 		f.goodProbes = 0
+		f.lastProbe = time.Time{}
+		f.recoveredAt = f.now()
 		return true
 	}
 	return false

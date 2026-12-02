@@ -4,6 +4,8 @@ import (
 	"strings"
 	"unicode"
 
+	"golang.org/x/text/unicode/norm"
+
 	"github.com/christian-lee/livesub/internal/config"
 )
 
@@ -19,10 +21,11 @@ import (
 //     「啊哈哈」「えっと」「嗯嗯」「哎呀」);
 //   - laughter: は/へ/ふ/ひ/ほ repeated, optionally after one vowel
 //     (「あはは」「えへへ」「うふふ」), 哈/呵/嘿/嘻 repeated, "haha";
-//   - a filler kana repeated (「あああ」「んん」), or う / ら / w repeated
-//     (groans, la-la singing, ｗｗｗ). Only these: a repeated kanji or other
-//     kana is usually a word said twice (何何？ 誰誰 对对对 好好好 ママママ
-//     のーのー) and is kept.
+//   - a filler kana alone or repeated 3+ times (「あ」「あああ」), twice only
+//     for お ふ へ ひ は ほ わ (「おお」; 「ええ」「ああ」 are "yes", 「んん」 "no");
+//     う / ら / w 3+ times (groans, la-la singing, ｗｗｗ). Only these: a
+//     repeated kanji or other kana is usually a word said twice (何何？ 誰誰
+//     对对对 好好好 ママママ のーのー ララ) and is kept.
 //
 // Single-kana fillers (あ え お ん …) only count alone or repeated: combined
 // they spell real words (あお 青, えん 円, あほ). Not filler, by design: はい,
@@ -49,11 +52,13 @@ var (
 		"へえ", "はあ", "ふう", "わあ", "おや", "あら",
 		"うふふ", "えへへ", "あはは", "いひひ", "むふふ", "にひひ",
 	}
+	// 哈 呵 嘿 嘻 only as laughs (doubled, or repeated alone): 嘻哈 is hip-hop.
 	fillerWordsZH = []string{
 		"啊", "嗯", "呃", "额", "哦", "噢", "喔", "唔", "哇", "呀", "诶", "欸", "哎", "唉",
-		"哈", "呵", "嘿", "嘻", "哼", "啦", "哎呀", "哎哟", "嗯哼",
+		"哼", "啦", "哎呀", "哎哟", "嗯哼", "哈哈", "呵呵", "嘿嘿", "嘻嘻",
 	}
-	fillerWordsEN = []string{"ah", "oh", "uh", "um", "umm", "hm", "hmm", "mm", "eh", "ha", "heh"}
+	fillerWordsEN = []string{"ah", "ahh", "oh", "ohh", "uh", "uhh", "um", "umm", "hm", "hmm", "hmmm", "mm", "mmm",
+		"eh", "ha", "heh", "hehe", "huh"}
 )
 
 // NewFillerFilter builds the filter from config; nil when it is disabled.
@@ -91,7 +96,8 @@ func NewFillerFilter(c config.FillerFilterConfig) *FillerFilter {
 // small っ (so 「アハハ」「えーっと…」「ん～」 become あはは / えと / ん).
 func normalizeFiller(s string) string {
 	var b strings.Builder
-	for _, r := range strings.ToLower(s) {
+	// NFKC first: full-width ｗ/ＯＫ and half-width ﾊﾊﾊ become w/ok/ハハハ.
+	for _, r := range strings.ToLower(norm.NFKC.String(s)) {
 		switch {
 		case unicode.IsSpace(r) || unicode.IsPunct(r) || unicode.IsSymbol(r):
 			continue
@@ -109,11 +115,18 @@ func normalizeFiller(s string) string {
 	return b.String()
 }
 
-// repeatable: runes that are filler when repeated (not alone).
+// repeatable: runes that are filler when repeated 3+ times (not alone).
 var repeatable = map[rune]bool{'う': true, 'ら': true, 'w': true}
 
+// twice: filler kana that are filler doubled too (おお, ふふ); え/あ/ん are not
+// (ええ, ああ = "yes"; んん = "no").
+var twice = map[rune]bool{'お': true, 'ふ': true, 'へ': true, 'ひ': true, 'は': true, 'ほ': true, 'わ': true}
+
+// zhLaugh: Chinese laugh characters, filler alone or repeated (哈, 哈哈哈…).
+var zhLaugh = map[rune]bool{'哈': true, '呵': true, '嘿': true, '嘻': true}
+
 // maxFillerRunes: longer lines are never treated as filler by word matching
-// (a repeated filler character is, at any length).
+// (a repeated filler character or a laugh is, at any length).
 const maxFillerRunes = 16
 
 // Filler reports whether text is nothing but fillers / laughter.
@@ -126,16 +139,25 @@ func (f *FillerFilter) Filler(text string) bool {
 	if len(r) == 0 || f.keep[n] {
 		return false
 	}
-	// A filler kana alone or repeated (あ, ああ, ん, んん, おおお), or a
-	// repeated groan / la-la / ｗ (ううう, ららら, www).
-	if same(r) && (f.singles[r[0]] || (repeatable[r[0]] && len(r) >= 2)) {
+	// One character, alone or repeated (any length): see the rules above.
+	if same(r) {
+		c := r[0]
+		switch {
+		case f.singles[c] && (len(r) != 2 || twice[c]):
+			return true
+		case repeatable[c] && len(r) >= 3:
+			return true
+		case zhLaugh[c] && !f.keep[string(c)]:
+			return true
+		case f.words[string(c)]: // 啊啊啊…, 嗯嗯 — a one-character filler word repeated
+			return true
+		}
+	}
+	if laughter(r) {
 		return true
 	}
 	if len(r) > maxFillerRunes {
 		return false
-	}
-	if laughter(r) {
-		return true
 	}
 	return f.words[n] || f.splits(r)
 }

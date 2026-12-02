@@ -51,6 +51,8 @@ type Agent struct {
 	balanceOK func(ctx context.Context) (bool, error)
 	// active is the recognizer of the current stream (for logs).
 	active atomic.Value
+	// lastSwitch is the last route logged by logSwitch ("deepseek>google").
+	lastSwitch atomic.Value
 	// fillers drops filler-only DeepSeek lines before translation (nil = off).
 	fillers *controller.FillerFilter
 }
@@ -123,7 +125,10 @@ func (a *Agent) UseDeepSeek(dc config.STTDeepSeekConfig, key string) *Agent {
 	if balanceURL == "" && dc.URL != "" {
 		// A custom ASR endpoint (proxy, test server): ask the same host.
 		if u, err := neturl.Parse(dc.URL); err == nil {
-			u.Path, u.RawQuery = "/user/balance", ""
+			// Keep a proxy's path prefix: https://proxy/deepseek/v1/tools/asr
+			// → https://proxy/deepseek/user/balance.
+			u.Path = strings.TrimSuffix(strings.TrimSuffix(u.Path, "/"), "/v1/tools/asr") + "/user/balance"
+			u.RawQuery = ""
 			balanceURL = u.String()
 		}
 	}

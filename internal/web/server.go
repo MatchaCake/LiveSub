@@ -1296,11 +1296,13 @@ func (s *Server) handleAdminStreamers(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, `{"error":"invalid json"}`, 400)
 			return
 		}
-		// The panel's form does not know stt_provider (set in config.yaml):
-		// an edit that does not mention it keeps the room's current value.
+		// The panel's form does not know stt_provider or alt_langs (set in
+		// config.yaml): an edit that does not mention them keeps the room's
+		// current values (it used to wipe alt_langs on every edit).
 		var keys map[string]json.RawMessage
 		_ = json.Unmarshal(body, &keys)
 		_, sentProvider := keys["stt_provider"]
+		_, sentAltLangs := keys["alt_langs"]
 		if req.Name == "" || req.RoomID == 0 {
 			http.Error(w, `{"error":"name and room_id required"}`, 400)
 			return
@@ -1319,6 +1321,9 @@ func (s *Server) handleAdminStreamers(w http.ResponseWriter, r *http.Request) {
 			if sc.Name == req.Name {
 				if !sentProvider {
 					req.STTProvider = sc.STTProvider
+				}
+				if !sentAltLangs {
+					req.AltLangs = sc.AltLangs
 				}
 				s.cfg.Streamers[i] = req
 				found = true

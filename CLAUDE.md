@@ -247,10 +247,12 @@ is not `false`; Apple when `stt.fallback` is active. With `provider: google` (or
 google) it is **Google → Apple**, exactly as before. Code: `internal/agent/stt_loop.go` (`runTiers`:
 each tier is the old reconnect loop; while a tier is down the tier below runs and the tier is probed).
 
-- **At stream start** (each pipeline) the free balance endpoint is asked first (3 s timeout): balance
-  used up / key refused → the stream starts on Google right away, no audio spent on a refused
-  segment (WARN `STT precheck: DeepSeek unusable, starting on the next recognizer`). A failed check
-  changes nothing. Running out *mid-stream* costs the one refused segment (usually 2–6 s, ≤ 15 s).
+- **At stream start** (each pipeline) the free balance endpoint is asked first (3 s timeout): only an
+  explicit `is_available: false` makes the stream start on Google right away, with no audio spent on
+  a refused segment (WARN `STT precheck: DeepSeek balance used up, starting on the next recognizer`).
+  Any error (network, proxy, 401 on that path) changes nothing. Running out *mid-stream* costs the
+  one refused segment (usually 2–6 s, ≤ 15 s). With a custom `stt.deepseek.url` the balance URL is
+  the same host and path prefix + `/user/balance` (or set `balance_url`).
 - **Leaving DeepSeek:** no balance (402) or key refused (401/403) → at once; otherwise the usual run
   (3 failed streams spanning ≥ 20 s, or failing for ≥ 60 s with ≥ 2 failures). **Leaving Google**
   (when it is standing in): the same rule → Apple. Apple failing → back to retrying the tier above
@@ -258,9 +260,18 @@ each tier is the old reconnect loop; while a tier is down the tier below runs an
 - **Coming back:** the tier that was left is probed in the background — DeepSeek 1 s of silence
   every 60 s, 2 good probes; Google 0.5 s of silence every 60 s, 2 good probes. **No balance:**
   probed every **10 min** (`balance_probe_sec`), and first with the free `GET /user/balance`: no ASR
-  request (no 402 in DeepSeek's logs, nothing billed) until `is_available` is true; then one good
-  ASR probe switches back. While DeepSeek is down and Google is standing in, Google can itself fall to
-  Apple and come back; DeepSeek recovering ends whichever is running.
+  request while it says `is_available: false` — except a real probe once an hour anyway, and always
+  when the balance check itself fails (a 402 is not billed; a broken balance API must not keep
+  DeepSeek off for good). One good ASR probe switches back. While DeepSeek is down and Google is standing in, Google can itself fall to
+  Apple and come back; DeepSeek recovering ends whichever is running. Each new DeepSeek outage gives
+  Google a clean start (its failures from an earlier episode are forgotten). Without the Apple backup
+  a Google that cannot start backs off and retries (it never ends the pipeline).
+- Probe timing lives on the Agent's switch state, so a pipeline restart (ffmpeg/CDN reconnect) does
+  not push the next probe back; the same route taken again after a restart is logged at Info
+  (`STT still on the lower recognizer (pipeline restarted)`), not as a new switch. A recognizer that
+  fails again within 5 min of coming back is probed half as often each time (≤ 10 min) — no flapping.
+- Known limit: with every output paused, an Apple stream only notices a recovery when the server
+  ends the idle stream (≤ 60 s); nothing is lost (nothing is being sent while paused).
 - **No lost lines:** the running stream is ended by closing its audio view — the recognizer sees the
   end of its audio and flushes (Google: finals for what it heard; Apple: `end`), and only then the
   next one starts. A stream that does not end within 10 s (`stopGrace`) is cancelled. The prober,
@@ -277,7 +288,8 @@ each tier is the old reconnect loop; while a tier is down the tier below runs an
 **Per-room recognizer:** `streamers[].stt_provider: google|deepseek` overrides `stt.provider` for that
 room (read when the room goes live). For rooms that sing a lot — DeepSeek is worse than Google at
 singing (47 % vs 37 % divergence on the 2026-12-02 sample). No room has one by default. It is a
-config.yaml-only setting: the panel's streamer form does not show it, and saving that form keeps it.
+config.yaml-only setting: the panel's streamer form does not show it, and saving that form keeps it
+(so does `alt_langs` since 2026-12-02 — the form never sent it, and every panel edit used to wipe it).
 
 **Balance alert** (Mac mini, not LiveSub): launchd `com.matchacake.livesub-deepseek-balance` runs
 `~/worker-runs/bin/jobs/livesub-deepseek-balance.py` hourly (through `quiet-job.py`). It reads the key
@@ -294,18 +306,20 @@ day. `--dry-run`, `--test`; threshold `--threshold` / `$LIVESUB_DS_THRESHOLD`. S
 **Filler filter** (`internal/controller/filler.go`, DeepSeek results only): a DeepSeek line that is
 *nothing but* fillers / laughter is dropped before translation (log `skipping junk STT reason="filler
 only"`). After removing punctuation, spaces, ー/〜 and small っ (katakana folded to hiragana): built-in
-fillers ja あ え お ん わ へ ほ ふ は ひ (alone or repeated only — combined they spell words: あお, えん,
-あほ), うん えと ええと あのう へえ はあ ふう わあ おや あら; zh 啊 嗯 呃 额 哦 噢 喔 唔 哇 呀 诶 欸 哎 唉 哈
-呵 嘿 嘻 哼 啦 哎呀 哎哟 嗯哼; en ah oh uh um hm hmm mm eh ha heh — or several of them (うんうん, 啊哈哈);
-laughter あはは/えへへ/うふふ/ははは; う/ら/w repeated (ううう, ららら, www). Never: はい, ううん, いや, よいしょ,
-あの, まあ, 好, 对对对, 何何, ママママ — any line with one real word in it is kept whole.
+fillers ja あ え お ん わ へ ほ ふ は ひ (alone or 3+ times; doubled only お ふ へ ひ は ほ わ — ええ/ああ mean
+"yes", んん "no"; never combined with others: あお, えん, あほ are words), うん えと ええと あのう へえ はあ ふう
+わあ おや あら; zh 啊 嗯 呃 额 哦 噢 喔 唔 哇 呀 诶 欸 哎 唉 哼 啦 哎呀 哎哟 嗯哼 哈哈 呵呵 嘿嘿 嘻嘻 (哈 呵 嘿 嘻
+only as laughs: 嘻哈 is kept); en ah(h) oh(h) uh(h) um(m) hm(mm) mm(m) eh ha heh hehe huh — or several
+of them (うんうん, 啊哈哈); laughter あはは/えへへ/うふふ/ははは at any length; う/ら/w 3+ times (ううう,
+ららら, www). Text is NFKC-normalized first (ｗｗｗ, ﾊﾊﾊ). Never: はい, ええ, ああ, ううん, いや, よいしょ, あの,
+まあ, 好, 对对对, 何何, ママママ, ララ — any line with one real word in it is kept whole.
 Config `stt.filler_filter`: `enabled: false` turns it off; `extra: [よいしょ]` adds words; `keep: [うん]`
 takes built-ins out. Read when a room goes live. Google results never go through it (Google does not
 write laughs out, and had no such filter); nor do Apple backup results.
-Replay 2026-12-02: on 74,817 real source lines (134 transcripts, Google era) it would drop 309
+Replay 2026-12-02: on 74,817 real source lines (134 transcripts, Google era) it would drop 307
 (0.41 %): うん 106 (all sent as 「嗯。」), え 25, あー 22, は 22, えーっと 18, あ 16, えー 14 … laughs, ららら;
 no line with content (checked every distinct line). An earlier version also dropped 对对对 / 何 何？ /
-ママ ママ — the "repeated character" rule is now limited to filler kana, う, ら, w. DeepSeek's own lines:
+ママ ママ, and the review found ええ / 嘻哈 — the rules above exclude them now. DeepSeek's own lines:
 on 10 short segments (≤ 2.6 s) laughter and noise came back as **empty text** (already skipped); in
 its whole-file transcripts 23 of 266 clauses were pure fillers (啊, 嘿嘿嘿, 哈哈哈哈哈, うん, あ …).
 

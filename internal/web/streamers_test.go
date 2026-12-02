@@ -14,9 +14,9 @@ import (
 
 // The panel's streamer form does not know stt_provider (a config.yaml-only
 // setting): saving the form must not wipe it. Sending it explicitly still works.
-func TestEditStreamerKeepsSTTProvider(t *testing.T) {
+func TestEditStreamerKeepsConfigOnlyFields(t *testing.T) {
 	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
-	cfg := &config.Config{Streamers: []config.StreamerConfig{{Name: "sing", RoomID: 1, SourceLang: "ja-JP", STTProvider: "google"}}}
+	cfg := &config.Config{Streamers: []config.StreamerConfig{{Name: "sing", RoomID: 1, SourceLang: "ja-JP", AltLangs: []string{"zh"}, STTProvider: "google"}}}
 	s := &Server{pool: bot.NewPool(), cfg: cfg, cfgPath: cfgPath, streamers: map[string]*streamerRuntime{},
 		wsConns: map[*websocket.Conn]map[int64]bool{}, wsBroadch: make(chan struct{}, 1)}
 	post := func(body string) {
@@ -31,6 +31,9 @@ func TestEditStreamerKeepsSTTProvider(t *testing.T) {
 	post(`{"name":"sing","room_id":1,"source_lang":"ja-JP","outputs":[],"command_uids":[]}`)
 	if got := s.cfg.Streamers[0].STTProvider; got != "google" {
 		t.Fatalf("after a panel edit stt_provider = %q", got)
+	}
+	if got := s.cfg.Streamers[0].AltLangs; len(got) != 1 || got[0] != "zh" {
+		t.Fatalf("after a panel edit alt_langs = %v", got)
 	}
 	saved, err := config.Load(cfgPath)
 	if err != nil || saved.Streamers[0].STTProvider != "google" {

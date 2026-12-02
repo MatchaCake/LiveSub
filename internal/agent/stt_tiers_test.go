@@ -322,3 +322,119 @@ func TestPrecheckEmptyBalanceStartsOnGoogle(t *testing.T) {
 		t.Fatalf("finals = %q", got)
 	}
 }
+
+// Review #1: the balance API failing (network, proxy 404, format change) must
+// not keep DeepSeek off for good — the real probe decides then.
+func TestBalanceAPIErrorsDoNotBlockRecovery(t *testing.T) {
+	var noBalance atomic.Bool
+	noBalance.Store(true)
+	ds := fakeDeepSeek(func(w http.ResponseWriter) bool {
+		if noBalance.Load() {
+			w.WriteHeader(http.StatusPaymentRequired)
+			_, _ = io.WriteString(w, `{"error":{"message":"Insufficient Balance"}}`)
+			return true
+		}
+		return false
+	})
+	defer ds.Close()
+	a := tierAgent(ds.URL, "", noErr, noErr)
+	a.balanceOK = func(context.Context) (bool, error) { return false, errors.New("HTTP 404") }
+	got := runAudio(t, a, newSpeechLoop(), func(s string) bool {
+		if s == "google" {
+			noBalance.Store(false) // topped up; the balance API is still broken
+		}
+		return s == "google deepseek"
+	})
+	if got != "google deepseek" {
+		t.Fatalf("finals = %q", got)
+	}
+}
+
+// Review #2: Google's failures from an earlier episode (it was still on Apple
+// when DeepSeek came back) must not send the next DeepSeek outage past Google.
+func TestNextOutageTriesGoogleAgain(t *testing.T) {
+	var sessions atomic.Int32
+	apple := fakeAppleServer(t, &sessions)
+	defer apple.Close()
+	var dsDown, gDown atomic.Bool
+	ds := fakeDeepSeek(func(w http.ResponseWriter) bool {
+		if dsDown.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return true
+		}
+		return false
+	})
+	defer ds.Close()
+	gErr := func() error {
+		if gDown.Load() {
+			return errors.New("rpc error: code = Unavailable desc = x")
+		}
+		return nil
+	}
+	a := tierAgent(ds.URL, wsURL(apple.URL), gErr, gErr)
+	got := runAudio(t, a, newSpeechLoop(), func(s string) bool {
+		switch s {
+		case "deepseek":
+			dsDown.Store(true)
+		case "deepseek google":
+			gDown.Store(true)
+		case "deepseek google apple":
+			dsDown.Store(false) // DeepSeek back while Google is still down
+		case "deepseek google apple deepseek":
+			gDown.Store(false) // Google fine again, nobody probes it any more
+			dsDown.Store(true) // next DeepSeek outage
+		}
+		return strings.HasPrefix(s, "deepseek google apple deepseek ") && len(s) > len("deepseek google apple deepseek ")
+	})
+	if got != "deepseek google apple deepseek google" {
+		t.Fatalf("finals = %q (the second outage must go to Google first)", got)
+	}
+}
+
+// Review #3: without the Apple backup, a Google that cannot even start (bad
+// credentials) must back off and retry — not end the pipeline over and over.
+func TestGoogleCannotStartNoBackupKeepsRetrying(t *testing.T) {
+	var dsDown atomic.Bool
+	ds := fakeDeepSeek(func(w http.ResponseWriter) bool {
+		if dsDown.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return true
+		}
+		return false
+	})
+	defer ds.Close()
+	a := tierAgent(ds.URL, "", noErr, noErr)
+	var creates atomic.Int32
+	a.secondary.newClient = func(context.Context) (primaryRecognizer, error) {
+		creates.Add(1)
+		return nil, errors.New("credentials: invalid_grant")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	ch := make(chan stt.StreamResult, 100)
+	done := make(chan struct{})
+	go func() { defer close(done); a.runSTT(ctx, newSpeechLoop(), ch) }()
+	var s sequence
+	for s.String() != "deepseek google-down deepseek" {
+		select {
+		case r := <-ch:
+			s.add(r.Text)
+			if s.String() == "deepseek" {
+				dsDown.Store(true)
+				go func() {
+					for creates.Load() < 3 {
+						time.Sleep(10 * time.Millisecond)
+					}
+					s.add("google-down")
+					dsDown.Store(false)
+				}()
+			}
+		case <-done:
+			t.Fatalf("runSTT returned (pipeline would restart); finals %q", s.String())
+		case <-ctx.Done():
+			t.Fatalf("timed out; finals %q", s.String())
+		}
+	}
+	cancel()
+	<-done
+}
