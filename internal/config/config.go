@@ -30,7 +30,7 @@ type StreamerConfig struct {
 	// Read when the room goes live.
 	STTProvider string `yaml:"stt_provider,omitempty" json:"stt_provider,omitempty"`
 	// TranslationProvider pins this room's translator ("gemini" | "deepseek");
-	// empty = the global translation.provider. Read when the room goes live.
+	// empty = the global translation.provider. Read for every line.
 	TranslationProvider string `yaml:"translation_provider,omitempty" json:"translation_provider,omitempty"`
 }
 
@@ -181,8 +181,8 @@ func (f STTFallbackConfig) ResolveSecret() (string, error) {
 
 type TranslationConfig struct {
 	// Provider is the primary translator: "gemini" (default) or "deepseek"
-	// (DeepSeek-V4.1-Flash; Gemini below stands in when it fails). Read when a
-	// room goes live: switching back is this one line, no restart.
+	// (DeepSeek-V4.1-Flash; Gemini below stands in when it fails). Read for
+	// every line: switching back is this one line, no restart, live rooms too.
 	Provider string `yaml:"provider" json:"provider"`
 	// APIKey / Model / FallbackModels configure Gemini (primary, or the
 	// stand-in behind DeepSeek).

@@ -64,9 +64,12 @@ Bot Pool:
 `translation.provider: deepseek` makes **DeepSeek-V4.1-Flash** the translator (`POST
 https://api.deepseek.com/chat/completions`, model id **`deepseek-flash`** — the API name; "DeepSeek-V4.1-Flash"
 is the version, docs https://api-docs.deepseek.com/quick_start/pricing). **Switch back = `provider: gemini`**
-(read when a room goes live; no restart). Per room: `streamers[].translation_provider: gemini|deepseek`
-(config.yaml only; the panel form keeps it). Key: **the speech recognizer's** (`stt.deepseek.api_key_file` /
-`$DEEPSEEK_API_KEY`), re-read when a room goes live — one key, one file; never in logs or errors.
+(read for **every line** from the hot-reloaded config — reaches rooms that are already live, no restart; WARN
+`translate provider changed for a running room (config)`). Per room: `streamers[].translation_provider:
+gemini|deepseek` (config.yaml only; the panel form keeps it). Key: **the speech recognizer's**
+(`stt.deepseek.api_key_file` / `$DEEPSEEK_API_KEY`), re-read at most every 30 s — one key, one file; never in logs
+or errors (DeepSeek's 401 text quotes a masked key tail: replaced by `[key]`). A new key after a refused key / no
+balance is probed with the next line instead of after 10 min.
 
 ```yaml
 translation:
@@ -79,7 +82,9 @@ translation:
 
 - **Thinking is ON by default** on `deepseek-flash` (`/models`: effort default `high`): every request sends
   `thinking: {type: disabled}`. `max_tokens` = 2×source runes + 64 (≤ 1024); `finish_reason: length` = failure.
-  Not streamed (the line is needed whole). A `<think>…</think>` block in the content is stripped; an unclosed one,
+  Only `finish_reason: stop` is accepted
+  (`content_filter`, `insufficient_system_resource`, `aborted` = partial text = failure). Not streamed (the line is
+  needed whole). A `<think>…</think>` block in the content is stripped; an unclosed one,
   or empty output, is a failure. `reasoning_content` is never read.
 - **Prompt:** the same text as Gemini's (`instructions()` in prompt.go), but as a **system** message with the line
   alone as the **user** message. In one user turn (Gemini's layout) DeepSeek answered 「Never.」 with "The source
@@ -107,7 +112,7 @@ translation:
   `translation provider is deepseek but its API key is unavailable; using Gemini`.
 - **Check a deployment without a live room:** `docker exec livesub livesub translate-test
   /home/christian-lee/Projects/livesub/configs/config.yaml 团长 'テストです。'` — same config, same choice, same
-  failover; prints provider, latency and the translation (billed, < ¥0.001).
+  failover; prints who translated it (deepseek / gemini standing in), latency and the translation (billed, < ¥0.001).
 
 Measured 2026-12-03 (Mac → official API, 12:30–12:50 Beijing = off-peak; 177 real lines: every 6th line of the
 2026-12-02 团长 stream (DeepSeek ASR, lots of singing, zh/ja/en/ko mixed) + 20 lines of 2026-11-22; the Gemini

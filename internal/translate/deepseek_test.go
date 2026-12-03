@@ -199,3 +199,13 @@ func TestStripThinking(t *testing.T) {
 		}
 	}
 }
+
+func TestDeepSeekPartialOutputIsAFailure(t *testing.T) {
+	for _, fr := range []string{"content_filter", "insufficient_system_resource", "aborted"} {
+		f := newFakeDS(t)
+		f.set(func(w http.ResponseWriter, _ map[string]any) { reply(w, "半句", fr) })
+		if _, err := f.translator().Translate(context.Background(), "少し。", "ja-JP", "zh-CN"); err == nil {
+			t.Errorf("finish_reason %s: half a subtitle accepted", fr)
+		}
+	}
+}

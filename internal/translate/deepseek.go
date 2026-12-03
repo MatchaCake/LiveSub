@@ -208,9 +208,15 @@ func (d *DeepSeekTranslator) Translate(ctx context.Context, text, sourceLang, ta
 		return "", &DeepSeekError{Msg: "unexpected response body"}
 	}
 	c := out.Choices[0]
-	if c.FinishReason == "length" {
+	switch c.FinishReason {
+	case "stop", "":
+	case "length":
 		// Hit max_tokens: the model was explaining, not translating.
 		return "", &DeepSeekError{Msg: "output cut off at max_tokens (model commentary?)"}
+	default:
+		// content_filter, insufficient_system_resource, aborted …: whatever
+		// came back is partial — never send half a subtitle.
+		return "", &DeepSeekError{Msg: "incomplete output (finish_reason " + c.FinishReason + ")"}
 	}
 	res := stripThinking(c.Message.Content)
 	if res == "" {
@@ -253,8 +259,13 @@ func errorMessage(raw []byte) string {
 	if msg == "" {
 		msg = strings.TrimSpace(string(raw))
 	}
+	msg = keyHint.ReplaceAllString(msg, "[key]")
 	if r := []rune(msg); len(r) > 160 {
 		msg = string(r[:160]) + "…"
 	}
 	return msg
 }
+
+// keyHint: DeepSeek's 401 text quotes the key, masked ("Your api key: ****abcd is
+// invalid"); even a masked tail stays out of the logs.
+var keyHint = regexp.MustCompile(`sk-[A-Za-z0-9*_-]+|\*{2,}[A-Za-z0-9_-]*`)

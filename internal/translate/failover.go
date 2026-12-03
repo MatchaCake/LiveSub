@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -40,6 +41,9 @@ type Failover struct {
 	// BalanceOK asks the free balance endpoint (nil = always probe for real).
 	BalanceOK func(ctx context.Context) (bool, error)
 	Now       func() time.Time // tests
+
+	servedPrimary atomic.Int64 // lines translated by DeepSeek
+	servedBackup  atomic.Int64 // lines translated by the backup
 
 	mu          sync.Mutex
 	onBackup    bool
@@ -131,6 +135,7 @@ func (f *Failover) Translate(ctx context.Context, text, sourceLang, targetLang s
 			rej := checkResult(text, res, sourceLang, targetLang)
 			if rej == nil {
 				res = singleLine(res)
+				f.servedPrimary.Add(1)
 				slog.Debug("translated", "from", text, "to", res, "target", targetLang, "model", f.Primary.ModelName())
 				return res, nil
 			}
@@ -144,6 +149,7 @@ func (f *Failover) Translate(ctx context.Context, text, sourceLang, targetLang s
 	}
 	if f.Backup == nil {
 		if haveKeep {
+			f.servedPrimary.Add(1)
 			return keep, nil
 		}
 		if dsErr == nil {
@@ -154,6 +160,7 @@ func (f *Failover) Translate(ctx context.Context, text, sourceLang, targetLang s
 	res, err := f.Backup.Translate(ctx, text, sourceLang, targetLang)
 	if err != nil {
 		if haveKeep {
+			f.servedPrimary.Add(1)
 			return keep, nil
 		}
 		if dsErr != nil {
@@ -161,7 +168,25 @@ func (f *Failover) Translate(ctx context.Context, text, sourceLang, targetLang s
 		}
 		return "", err
 	}
+	f.servedBackup.Add(1)
 	return res, nil
+}
+
+// Served returns how many lines DeepSeek and the backup have translated.
+func (f *Failover) Served() (primary, backup int64) {
+	return f.servedPrimary.Load(), f.servedBackup.Load()
+}
+
+// KeyChanged: a new API key was installed. If DeepSeek was left because the key
+// was refused or the balance ran out, the next line probes at once instead of
+// waiting up to 10 minutes.
+func (f *Failover) KeyChanged() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.onBackup && f.fatal {
+		f.nextProbe = time.Time{}
+		f.lastReal = time.Time{} // probe for real: the balance check says nothing about a new key
+	}
 }
 
 // usePrimary decides whether this line goes to DeepSeek; probe = it is the
