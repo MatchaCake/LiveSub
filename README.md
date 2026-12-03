@@ -1,6 +1,6 @@
 # LiveSub
 
-Real-time live stream translator — captures audio, transcribes with DeepSeek ASR or Google STT (Apple on-device backup), translates with Gemini, and sends translated danmaku to Bilibili.
+Real-time live stream translator — captures audio, transcribes with DeepSeek ASR or Google STT (Apple on-device backup), translates with DeepSeek (Gemini standing in) or Gemini, and sends translated danmaku to Bilibili.
 
 📖 [User Manual / 使用手册 / ユーザーマニュアル](docs/MANUAL.md)
 
@@ -10,7 +10,7 @@ Real-time live stream translator — captures audio, transcribes with DeepSeek A
 - **Multi-output** — Per-streamer outputs: different languages, rooms, bots, prefix/suffix per output
 - **Live detection** — Auto-starts/stops translation when streamers go live (30s polling)
 - **Real-time STT** — DeepSeek ASR (default on the NAS since 2026-12-02: live audio cut at pauses, one request per utterance) or Google Cloud Speech-to-Text streaming (`stt.provider`, or per room `stt_provider`), with auto-reconnect and backoff. While DeepSeek is down (no balance, key refused, failing) Google stands in; the Apple on-device recognizer is the last backup. DeepSeek lines that are only fillers / laughter (哈哈, 啊, えー, うん) are not translated
-- **AI translation** — Gemini 2.5 Flash-Lite for fast, context-aware translation with language detection
+- **AI translation** — DeepSeek-V4.1-Flash (`deepseek-flash`, thinking off; default on the NAS since 2026-12-03, ≈ 0.5 s per line) with the Gemini model chain standing in line by line and while DeepSeek is down; or Gemini alone (`translation.provider`, or per room `translation_provider`)
 - **Multi-account danmaku** — Bot pool with per-output account assignment and round-robin delivery
 - **Danmaku commands** — `/off` `/on` `/list` `/help` commands in live room with UID whitelist
 - **Web control panel** — Pause/resume per output, manage accounts, download transcripts
@@ -72,7 +72,7 @@ Real-time live stream translator — captures audio, transcribes with DeepSeek A
 
 - Linux with ffmpeg
 - DeepSeek API key with balance (`stt.provider: deepseek`) or a Google Cloud service account with Speech-to-Text API enabled (`stt.provider: google`)
-- Gemini API key
+- Gemini API key (primary translator, or the stand-in behind DeepSeek; DeepSeek translation uses the same DeepSeek key as speech recognition)
 - Bilibili account cookies — or add via web UI QR login
 
 ## Config
@@ -88,8 +88,11 @@ stt:
   # filler_filter: { enabled: true, extra: [], keep: [] }   # drop filler-only DeepSeek lines
 
 translation:
-  api_key: "your-gemini-api-key"
-  model: "gemini-2.5-flash-lite"
+  provider: deepseek                       # deepseek | gemini (switch back = gemini); key = stt.deepseek's
+  api_key: "your-gemini-api-key"           # Gemini: stands in behind DeepSeek
+  model: "gemini-3.8-flash"
+  fallback_models: [gemini-3.7-flash, gemini-3.6-flash]
+  # deepseek: { timeout_sec: 4, fail_after: 3, probe_sec: 60, balance_probe_sec: 600 }   (defaults)
 
 bots:
   - name: "bot1"
@@ -249,7 +252,9 @@ internal/
     google.go            Google STT streaming (auto-reconnect, backoff)
     apple.go, failover.go  Apple backup recognizer + primary/backup switch policy
   translate/
-    gemini.go            Gemini translation client
+    gemini.go            Gemini translation client (model chain)
+    deepseek.go          DeepSeek translation client (deepseek-flash, thinking off)
+    failover.go          DeepSeek primary, Gemini standing in (per line + while down)
   transcript/
     logger.go            CSV transcript writer with timeline
   auth/
@@ -274,7 +279,8 @@ Dockerfile               Multi-stage build (golang → debian-slim + ffmpeg)
 
 ## Cost
 
-Speech recognition: DeepSeek ASR ≈ $0.12 per stream-hour ($0.116/h of audio, billed per second; $0.06 at the limited-time price). Google STT was ~$2/hr/stream. Gemini Flash translation is negligible.
+Speech recognition: DeepSeek ASR ≈ $0.12 per stream-hour ($0.116/h of audio, billed per second; $0.06 at the limited-time price). Google STT was ~$2/hr/stream.
+Translation: DeepSeek ≈ ¥0.13 per stream-hour off-peak (streams at 21:00 Beijing are off-peak), ¥0.26 at peak (weekdays 9–12 and 14–18 Beijing); Gemini 3.8 Flash ≈ $0.12 (≈ ¥0.8), doubling on 2027-01-01. Same DeepSeek balance pays both: ≈ ¥0.5 per stream-hour in total at the ASR limited-time price.
 
 ## License
 

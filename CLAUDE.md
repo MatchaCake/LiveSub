@@ -1,7 +1,7 @@
 # CLAUDE.md — LiveSub
 
 ## Overview
-Real-time Bilibili live stream translator. One Docker container per streamer. Captures audio via ffmpeg, transcribes with DeepSeek ASR (primary since 2026-12-02; Google Cloud STT stands in while DeepSeek is down and is one config line away, Apple on-device as last backup), translates to multiple languages with Gemini, sends translated danmaku to Bilibili via bot pool. Web control panel with multi-user auth.
+Real-time Bilibili live stream translator. One Docker container per streamer. Captures audio via ffmpeg, transcribes with DeepSeek ASR (primary since 2026-12-02; Google Cloud STT stands in while DeepSeek is down and is one config line away, Apple on-device as last backup), translates with DeepSeek-V4.1-Flash (primary since 2026-12-03; the Gemini model chain stands in per line and while DeepSeek is down, one config line away), sends translated danmaku to Bilibili via bot pool. Web control panel with multi-user auth.
 
 ## Module
 `github.com/christian-lee/livesub`
@@ -9,7 +9,7 @@ Real-time Bilibili live stream translator. One Docker container per streamer. Ca
 ## Architecture
 ```
 Agent (per streamer):
-  ffmpeg (PCM) → STT (DeepSeek ASR | Google; Apple backup) → Translation Fan-out (Gemini) → Controller
+  ffmpeg (PCM) → STT (DeepSeek ASR | Google; Apple backup) → Translation Fan-out (DeepSeek | Gemini; Gemini behind DeepSeek) → Controller
 
 Controller:
   Receives multi-lang Translation → routes to Outputs → Bot Pool
@@ -35,7 +35,7 @@ Bot Pool:
 - `internal/agent/stt_loop.go` — recognizer chain DeepSeek → Google → Apple (switching, probing, graceful hand-over)
 - `tools/apple-stt-server/` — the backup recognizer service on the Mac mini (Swift + node front, own README)
 - `cmd/sttbench/` — compare recognizers on recorded audio (`bench`, providers google/apple/deepseek), show DeepSeek segmentation offline (`segments`), rehearse failover (`drill`); never touches Bilibili
-- `internal/translate/` — Gemini translation client (target lang per-call)
+- `internal/translate/` — `Translator` interface; `gemini.go` Gemini model chain, `deepseek.go` DeepSeek chat client, `failover.go` DeepSeek primary + Gemini stand-in (target lang per-call); `cmd/livesub/translate_setup.go` picks one per room (`livesub translate-test`)
 - `internal/web/` — HTTP server, auth, control panel, admin panel
 - `internal/auth/` — SQLite user/session/account management, Bilibili QR login
 - `internal/transcript/` — Multi-language CSV transcript logging
@@ -59,8 +59,76 @@ Bot Pool:
 ## Config
 `configs/config.yaml` — Per-streamer config: STT credentials, Gemini API key, outputs (platform + lang + bot), bots, web port, auth
 
+## Translation primary: DeepSeek (2026-12-03)
+
+`translation.provider: deepseek` makes **DeepSeek-V4.1-Flash** the translator (`POST
+https://api.deepseek.com/chat/completions`, model id **`deepseek-flash`** — the API name; "DeepSeek-V4.1-Flash"
+is the version, docs https://api-docs.deepseek.com/quick_start/pricing). **Switch back = `provider: gemini`**
+(read when a room goes live; no restart). Per room: `streamers[].translation_provider: gemini|deepseek`
+(config.yaml only; the panel form keeps it). Key: **the speech recognizer's** (`stt.deepseek.api_key_file` /
+`$DEEPSEEK_API_KEY`), re-read when a room goes live — one key, one file; never in logs or errors.
+
+```yaml
+translation:
+    provider: deepseek            # gemini = the old behaviour, exactly
+    api_key: …                    # Gemini, now the stand-in
+    model: gemini-3.8-flash
+    fallback_models: [gemini-3.7-flash, gemini-3.6-flash]
+    # deepseek: { model: deepseek-flash, timeout_sec: 4, fail_after: 3, probe_sec: 60, balance_probe_sec: 600 }  (defaults; read at startup)
+```
+
+- **Thinking is ON by default** on `deepseek-flash` (`/models`: effort default `high`): every request sends
+  `thinking: {type: disabled}`. `max_tokens` = 2×source runes + 64 (≤ 1024); `finish_reason: length` = failure.
+  Not streamed (the line is needed whole). A `<think>…</think>` block in the content is stripped; an unclosed one,
+  or empty output, is a failure. `reasoning_content` is never read.
+- **Prompt:** the same text as Gemini's (`instructions()` in prompt.go), but as a **system** message with the line
+  alone as the **user** message. In one user turn (Gemini's layout) DeepSeek answered 「Never.」 with "The source
+  text for translation is missing—only the instructions were provided…" (1 of 177 lines) and romanized more
+  katakana (Pabron, Tadashikaru, Kasan, Matryoshka, Emblem, Banpabu: 6 → 2 of the 31 problem lines, retested).
+- **Every reply goes through `checkResult`** (quality.go: source language / romaji / commentary): rejected → that
+  line is translated by Gemini (a rejected-but-`keep` DeepSeek reply is still sent if Gemini fails too). On the
+  177-line sample 4 replies would have been rejected (3 romaji, 1 commentary). Not counted as an outage.
+- **Failover** (`internal/translate/failover.go`, one instance shared by all rooms = one account):
+  - A failed DeepSeek call (error, **4 s timeout**, 429, 5xx, empty) → **that line goes to Gemini** (no line lost;
+    worst case 4 s + Gemini). WARN `translate: deepseek failed, this line goes to gemini … failures=1/3`.
+  - **3 failures in a row**, or **at once on 402 (no balance) / 401 / 403 (key refused)** → every line goes straight
+    to Gemini: WARN `translate switched provider from=deepseek to=gemini reason="3 failures in a row"` (or
+    `"no balance (HTTP 402)"`, `"key refused (HTTP 401)"`).
+  - **Coming back:** the first line after 60 s is a probe (DeepSeek first, Gemini if it fails); one good probe →
+    WARN `translate switched provider from=gemini to=deepseek reason="deepseek recovered" after=…`. A failed probe
+    doubles the wait (≤ 10 min), so does failing again within 5 min of coming back. Out of balance / key refused:
+    every 10 min, first the free `GET /user/balance` — no billed call while it says `is_available: false`, except a
+    real probe once an hour and whenever the balance check itself fails. Probes: INFO `translate probe: staying on
+    gemini provider=deepseek err=… next_probe=…`. Only one probe in flight; the other lines go to Gemini.
+  - A cancelled line (stream ending) counts as nothing.
+- **Logs:** startup `translate setup provider=deepseek effective=deepseek model=deepseek-flash key=ok backup=gemini
+  backup_models=[…]` (+ `room_<name>=gemini` for pinned rooms); each room going live `translate provider configured
+  name=… provider=deepseek model=deepseek-flash backup=gemini … on_backup_now=false`. Key missing → ERROR
+  `translation provider is deepseek but its API key is unavailable; using Gemini`.
+- **Check a deployment without a live room:** `docker exec livesub livesub translate-test
+  /home/christian-lee/Projects/livesub/configs/config.yaml 团长 'テストです。'` — same config, same choice, same
+  failover; prints provider, latency and the translation (billed, < ¥0.001).
+
+Measured 2026-12-03 (Mac → official API, 12:30–12:50 Beijing = off-peak; 177 real lines: every 6th line of the
+2026-12-02 团长 stream (DeepSeek ASR, lots of singing, zh/ja/en/ko mixed) + 20 lines of 2026-11-22; the Gemini
+translations are what went out on those nights):
+
+| | DeepSeek `deepseek-flash` | Gemini `gemini-3.8-flash` (thinkingBudget 0) |
+|---|---|---|
+| line latency p50 / p95 / max | **0.48 / 0.77 / 1.3 s** (first token 0.26 / 0.54 s) | 2.44 / 5.12 / 16.8 s (30 lines; first token 2.2 / 5.1 s) |
+| failures | 0 / 240 calls | 85 failed calls (504 DEADLINE_EXCEEDED, 10 s each) on 936 lines on 2026-12-02 |
+| quality (read line by line) | equal on ~150 / 177; worse on ~15 (katakana names romanized or garbled — fewer with the system-message layout —, misread garbled ASR / lyrics: アイロに → 熨斗, 振り返して → 回头看); better on ~5 (ニトリ → 宜得利 where Gemini said 宜家; 年長いくつ → 你多大年纪) | |
+| commentary / refusal / thinking leaked | 1 (「Never.」, fixed by the system message), 0, 0 | 0 |
+
+Cost (per 1M tokens, CNY; peak = weekdays 9–12 and 14–18 Beijing, off-peak half): input ¥2 (cache hit ¥0.04),
+output ¥8. A line is ≈ 235 input + 13 output tokens; a stream makes ≈ 450 lines/hour → **≈ ¥0.13 per
+stream-hour off-peak (21:00 streams), ¥0.26 at peak**. Gemini 3.8 Flash ($0.75 in / $3.75 out until 2026-12-31,
+double from 2027-01-01) ≈ $0.12 (≈ ¥0.8) per stream-hour. With DeepSeek ASR (≈ ¥0.4/h at its limited-time price)
+the one balance pays ≈ ¥0.55 per stream-hour (≈ ¥1 after the ASR offer ends); 25–35 stream-hours a month ≈ ¥15–20.
+
 ## Translation model chain (2026-10-14)
 
+Gemini: the primary with `translation.provider: gemini`, else the stand-in behind DeepSeek (above).
 Current: **`gemini-3.8-flash`** → fallback `gemini-3.7-flash` → `gemini-3.6-flash`,
 set in server-side `configs/config.yaml`:
 
@@ -295,8 +363,8 @@ config.yaml-only setting: the panel's streamer form does not show it, and saving
 `~/worker-runs/bin/jobs/livesub-deepseek-balance.py` hourly (through `quiet-job.py`). It reads the key
 from the Mac keychain (`-a happyclaw -s livesub-deepseek-api-key`; keep it the same as the NAS key
 file), asks `GET https://api.deepseek.com/user/balance` (free), and messages the **ops alert bot**
-(via `notify-report.py`, `NOTIFY_SERVICES=chris-ops-alert-telegram-bot`): below **¥10** (≈ 25
-stream-hours at ¥0.4) once, then at most once a day, reset when the balance is back above; used up →
+(via `notify-report.py`, `NOTIFY_SERVICES=chris-ops-alert-telegram-bot`): below **¥10** (≈ 18
+stream-hours at ¥0.55 = ASR ¥0.4 + translation ¥0.13+; the same balance pays for translation since 2026-12-03) once, then at most once a day, reset when the balance is back above; used up →
 one message, and one more when LiveSub has really switched a room away for lack of balance (it greps
 the NAS log for the switch line over `ssh nas-admin`); key refused or 6 h of failed checks → once a
 day. `--dry-run`, `--test`; threshold `--threshold` / `$LIVESUB_DS_THRESHOLD`. State
@@ -443,7 +511,7 @@ bili-digest `refresh.py`): cookie/info → correspond (RSA-OAEP-SHA256 `refresh_
 - `github.com/MatchaCake/bilibili_dm_lib` — Danmaku sending
 - `github.com/MatchaCake/bilibili_stream_lib` — Stream monitoring & audio capture
 - `cloud.google.com/go/speech` — Google STT (DeepSeek ASR is plain HTTPS, no SDK)
-- `google.golang.org/genai` — Gemini
+- `google.golang.org/genai` — Gemini (DeepSeek translation is plain HTTPS, no SDK)
 - `github.com/mattn/go-sqlite3` — SQLite
 - `github.com/fsnotify/fsnotify` — Config hot reload
 - ffmpeg (system binary)
