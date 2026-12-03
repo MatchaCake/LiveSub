@@ -23,7 +23,7 @@ import (
 // translations to the Controller.
 type Agent struct {
 	streamer   config.StreamerConfig
-	translator *translate.GeminiTranslator
+	translator translate.Translator
 	ctrl       *controller.Controller
 
 	// Backup speech recognizer (nil = Google only, the default).
@@ -65,7 +65,7 @@ type primaryRecognizer interface {
 }
 
 // New creates a new Agent for a specific streamer.
-func New(streamer config.StreamerConfig, translator *translate.GeminiTranslator, ctrl *controller.Controller) *Agent {
+func New(streamer config.StreamerConfig, translator translate.Translator, ctrl *controller.Controller) *Agent {
 	a := &Agent{
 		streamer:   streamer,
 		translator: translator,

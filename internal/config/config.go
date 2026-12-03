@@ -29,6 +29,18 @@ type StreamerConfig struct {
 	// empty = the global stt.provider. E.g. a room that sings a lot: google.
 	// Read when the room goes live.
 	STTProvider string `yaml:"stt_provider,omitempty" json:"stt_provider,omitempty"`
+	// TranslationProvider pins this room's translator ("gemini" | "deepseek");
+	// empty = the global translation.provider. Read when the room goes live.
+	TranslationProvider string `yaml:"translation_provider,omitempty" json:"translation_provider,omitempty"`
+}
+
+// TranslatorFor is the room's translator: its translation_provider, else the
+// global one.
+func (s StreamerConfig) TranslatorFor(global TranslationConfig) string {
+	if p := strings.ToLower(strings.TrimSpace(s.TranslationProvider)); p != "" {
+		return p
+	}
+	return global.PrimaryProvider()
 }
 
 // PrimaryProvider is the room's primary recognizer: its stt_provider, else the
@@ -168,12 +180,41 @@ func (f STTFallbackConfig) ResolveSecret() (string, error) {
 }
 
 type TranslationConfig struct {
+	// Provider is the primary translator: "gemini" (default) or "deepseek"
+	// (DeepSeek-V4.1-Flash; Gemini below stands in when it fails). Read when a
+	// room goes live: switching back is this one line, no restart.
 	Provider string `yaml:"provider" json:"provider"`
-	APIKey   string `yaml:"api_key" json:"api_key"`
-	Model    string `yaml:"model" json:"model"`
+	// APIKey / Model / FallbackModels configure Gemini (primary, or the
+	// stand-in behind DeepSeek).
+	APIKey string `yaml:"api_key" json:"api_key"`
+	Model  string `yaml:"model" json:"model"`
 	// FallbackModels are tried in order when the primary model fails
 	// (error, timeout, rate limit, model unavailable).
 	FallbackModels []string `yaml:"fallback_models,omitempty" json:"fallback_models,omitempty"`
+	// DeepSeek tunes provider "deepseek". Its API key is the speech
+	// recognizer's (stt.deepseek.api_key_file / $DEEPSEEK_API_KEY): one key,
+	// one source.
+	DeepSeek TranslationDeepSeekConfig `yaml:"deepseek,omitempty" json:"-"`
+}
+
+// PrimaryProvider is the normalized translation.provider ("gemini" when empty).
+func (t TranslationConfig) PrimaryProvider() string {
+	p := strings.ToLower(strings.TrimSpace(t.Provider))
+	if p == "" {
+		return "gemini"
+	}
+	return p
+}
+
+// TranslationDeepSeekConfig tunes DeepSeek translation. Zero values = defaults.
+// Read at startup (a change needs a restart; provider itself does not).
+type TranslationDeepSeekConfig struct {
+	Model           string `yaml:"model,omitempty"`             // default deepseek-flash (DeepSeek-V4.1-Flash)
+	URL             string `yaml:"url,omitempty"`               // default https://api.deepseek.com/chat/completions
+	TimeoutSec      int    `yaml:"timeout_sec,omitempty"`       // per call (default 4); then Gemini takes the line
+	FailAfter       int    `yaml:"fail_after,omitempty"`        // failed calls in a row before switching to Gemini (default 3)
+	ProbeSec        int    `yaml:"probe_sec,omitempty"`         // first retry of DeepSeek after a switch (default 60, doubles to 600)
+	BalanceProbeSec int    `yaml:"balance_probe_sec,omitempty"` // while out of balance / key refused (default 600)
 }
 
 type OutputConfig struct {

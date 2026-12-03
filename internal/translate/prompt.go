@@ -38,11 +38,17 @@ func isChinese(lang string) bool {
 	return strings.HasPrefix(l, "zh") || strings.HasPrefix(l, "cmn")
 }
 
-// buildPrompt renders the instruction block followed by the text to translate.
-func buildPrompt(text, sourceLang, targetLang string) string {
+// instructions is the instruction block for one language pair.
+func instructions(sourceLang, targetLang string) string {
 	rule := properNounsDefault
 	if isChinese(targetLang) {
 		rule = properNounsChinese
 	}
-	return fmt.Sprintf(promptBase, sourceLang, targetLang) + rule + "\n\n" + text
+	return fmt.Sprintf(promptBase, sourceLang, targetLang) + rule
+}
+
+// buildPrompt renders the instruction block followed by the text to translate
+// (Gemini: one user turn).
+func buildPrompt(text, sourceLang, targetLang string) string {
+	return instructions(sourceLang, targetLang) + "\n\n" + text
 }

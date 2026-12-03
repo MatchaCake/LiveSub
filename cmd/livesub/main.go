@@ -36,6 +36,7 @@ func main() {
 	if len(os.Args) < 2 {
 		fmt.Println("Usage:")
 		fmt.Println("  livesub run [config]     Start monitoring & translating")
+		fmt.Println("  livesub translate-test <config> <room name> <text>   Translate one line the way that room would (billed; no Bilibili)")
 		os.Exit(1)
 	}
 
@@ -52,6 +53,15 @@ func main() {
 				return
 			}
 			slog.Error("run failed", "err", err)
+			os.Exit(1)
+		}
+	case "translate-test":
+		if len(os.Args) < 5 {
+			fmt.Fprintln(os.Stderr, "usage: livesub translate-test <config> <room name> <text>")
+			os.Exit(2)
+		}
+		if err := translateTest(os.Args[2], os.Args[3], strings.Join(os.Args[4:], " ")); err != nil {
+			fmt.Fprintln(os.Stderr, "translate-test:", err)
 			os.Exit(1)
 		}
 	default:
@@ -96,6 +106,8 @@ func run(cfgPath string) error {
 	if err != nil {
 		return fmt.Errorf("init translator: %w", err)
 	}
+	trs := newTranslators(translator, hotCfg.Get)
+	logTranslateSetup(cfg, trs)
 	// Init bot pool from config
 	pool := bot.NewPool()
 	for _, bc := range cfg.Bots {
@@ -591,7 +603,7 @@ func run(cfgPath string) error {
 					}
 
 					// Create and run agent
-					a := agent.New(sc, translator, ctrl)
+					a := agent.New(sc, trs.forRoom(sc), ctrl)
 					stc := hotCfg.Get().STT
 					switch p := sc.PrimaryProvider(stc); p {
 					case "google":

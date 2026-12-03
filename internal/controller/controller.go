@@ -1013,7 +1013,7 @@ func isLangMatch(detected, target string) bool {
 }
 
 // TranslateAndSubmit handles the translation fan-out for a single STT result.
-func TranslateAndSubmit(ctx context.Context, ctrl *Controller, translator *translate.GeminiTranslator, seq int, sourceText, sourceLang string, outputs []config.OutputConfig) {
+func TranslateAndSubmit(ctx context.Context, ctrl *Controller, translator translate.Translator, seq int, sourceText, sourceLang string, outputs []config.OutputConfig) {
 	needed := make(map[string]bool)
 	for _, o := range outputs {
 		if o.TargetLang != "" && !isLangMatch(sourceLang, o.TargetLang) {
