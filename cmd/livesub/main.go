@@ -23,6 +23,8 @@ import (
 	"github.com/christian-lee/livesub/internal/command"
 	"github.com/christian-lee/livesub/internal/config"
 	"github.com/christian-lee/livesub/internal/controller"
+	"github.com/christian-lee/livesub/internal/health"
+	"github.com/christian-lee/livesub/internal/streamurl"
 	"github.com/christian-lee/livesub/internal/transcript"
 	"github.com/christian-lee/livesub/internal/translate"
 	"github.com/christian-lee/livesub/internal/web"
@@ -37,6 +39,7 @@ func main() {
 		fmt.Println("Usage:")
 		fmt.Println("  livesub run [config]     Start monitoring & translating")
 		fmt.Println("  livesub translate-test <config> <room name> <text>   Translate one line the way that room would (billed; no Bilibili)")
+		fmt.Println("  livesub stream-test [--skip-legacy] [--seconds N] <room_id>   Get the stream URL and read N s of audio (no STT, no danmaku)")
 		os.Exit(1)
 	}
 
@@ -62,6 +65,11 @@ func main() {
 		}
 		if err := translateTest(os.Args[2], os.Args[3], strings.Join(os.Args[4:], " ")); err != nil {
 			fmt.Fprintln(os.Stderr, "translate-test:", err)
+			os.Exit(1)
+		}
+	case "stream-test":
+		if err := streamTest(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, "stream-test:", err)
 			os.Exit(1)
 		}
 	default:
@@ -298,6 +306,9 @@ func run(cfgPath string) error {
 
 	// Web server
 	webServer := web.NewServer(pool, webPort, authStore, transcriptDir, cfg, cfgPath)
+	// Per-room pipeline health: panel hint + LAN /healthz (Mac alert job).
+	pipeHealth := health.New()
+	webServer.SetHealth(pipeHealth)
 
 	// Register callbacks
 	webServer.OnAccountChange(syncDBBots)
@@ -557,6 +568,7 @@ func run(cfgPath string) error {
 					mu.Unlock()
 					continue
 				}
+				pipeHealth.Live(ev.RoomID, sc.Name)
 
 				slog.Info("room went live, starting pipeline",
 					"name", sc.Name,
@@ -604,6 +616,7 @@ func run(cfgPath string) error {
 
 					// Create and run agent
 					a := agent.New(sc, trs.forRoom(sc), ctrl)
+					a.WithHealth(pipeHealth).WithStreamCookies(streamCookies(pool, sc))
 					stc := hotCfg.Get().STT
 					switch p := sc.PrimaryProvider(stc); p {
 					case "google":
@@ -663,6 +676,7 @@ func run(cfgPath string) error {
 					}
 				}(streamerCfg)
 			} else {
+				pipeHealth.Offline(ev.RoomID)
 				if as, ok := active[ev.RoomID]; ok {
 					slog.Info("room went offline, stopping", "name", as.name, "room", ev.RoomID)
 					as.cancel()
@@ -774,4 +788,31 @@ func googleUsable(c config.STTConfig) (bool, string) {
 	}
 	f.Close()
 	return true, ""
+}
+
+// streamCookies returns the logged-in accounts of sc's outputs (in config
+// order, usable ones only) for the stream-URL lookup's last step. Read on every
+// lookup, so a refreshed or expired cookie is picked up; the cookie is only put
+// in the request header (never logged).
+func streamCookies(pool *bot.Pool, sc config.StreamerConfig) func() []streamurl.Cookie {
+	return func() []streamurl.Cookie {
+		var out []streamurl.Cookie
+		seen := map[string]bool{}
+		for _, o := range sc.Outputs {
+			for _, name := range o.AccountPool() {
+				if seen[name] {
+					continue
+				}
+				seen[name] = true
+				bb, ok := pool.Get(name).(*bot.BilibiliBot)
+				if !ok || bb == nil || !bb.Available() {
+					continue
+				}
+				if sd := bb.SESSDATA(); sd != "" {
+					out = append(out, streamurl.Cookie{Account: name, SESSDATA: sd})
+				}
+			}
+		}
+		return out
+	}
 }

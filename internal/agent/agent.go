@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -11,9 +12,10 @@ import (
 	"sync/atomic"
 	"time"
 
-	stream "github.com/MatchaCake/bilibili_stream_lib"
 	"github.com/christian-lee/livesub/internal/config"
 	"github.com/christian-lee/livesub/internal/controller"
+	"github.com/christian-lee/livesub/internal/health"
+	"github.com/christian-lee/livesub/internal/streamurl"
 	"github.com/christian-lee/livesub/internal/stt"
 	"github.com/christian-lee/livesub/internal/translate"
 	"google.golang.org/api/option"
@@ -55,6 +57,15 @@ type Agent struct {
 	lastSwitch atomic.Value
 	// fillers drops filler-only DeepSeek lines before translation (nil = off).
 	fillers *controller.FillerFilter
+
+	// Pipeline start (start.go): stream-URL accounts, health reporting, and
+	// test hooks for the URL lookup, the capture and the retry pacing.
+	cookies      func() []streamurl.Cookie
+	health       *health.Tracker
+	resolveURL   func(ctx context.Context) (*streamurl.Result, error)
+	capture      func(ctx context.Context, url string) (io.ReadCloser, error)
+	urlBackoff   []time.Duration
+	runningAfter time.Duration
 }
 
 // primaryRecognizer is the part of *stt.GoogleSTT / *stt.DeepSeekSTT the pipeline uses.
@@ -236,10 +247,15 @@ func (a *Agent) WithFallback(fb config.STTFallbackConfig, secret string) *Agent 
 // Run starts the Agent pipeline: stream capture → STT → translate → controller.
 // Blocks until ctx is cancelled or the stream ends.
 // Automatically restarts ffmpeg + STT if the audio stream dies.
+//
+// Two kinds of restart: no stream URL (Bilibili gives none for this stream —
+// paced by DefaultURLBackoff up to 5 min, logged once per reason, see
+// start.go) and everything else (ffmpeg / CDN / STT — 1 s doubling to 30 s).
 func (a *Agent) Run(ctx context.Context) error {
 	sc := a.streamer
 	backoff := time.Second
 	const maxBackoff = 30 * time.Second
+	retry := &urlRetry{backoff: a.urlBackoff}
 
 	for {
 		if ctx.Err() != nil {
@@ -247,9 +263,28 @@ func (a *Agent) Run(ctx context.Context) error {
 		}
 
 		pipelineStart := time.Now()
-		err := a.runPipeline(ctx)
+		ran, err := a.runPipeline(ctx)
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+
+		var uerr *streamurl.Error
+		if errors.As(err, &uerr) {
+			now := time.Now()
+			wait, news := retry.failed(uerr, now)
+			a.logURLFailure(retry, uerr, wait, news, now)
+			a.health.Failed(sc.RoomID, uerr.Kind.String(), uerr.Code, uerr.Reason(), wait)
+			select {
+			case <-time.After(wait):
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			continue
+		}
+		if retry.fails > 0 {
+			slog.Warn("got stream URL again", "name", sc.Name, "after_failures", retry.fails,
+				"down_for", time.Since(retry.since).Round(time.Second))
+			retry.reset()
 		}
 
 		// A pipeline that ran for a while was healthy — restart quickly instead
@@ -263,6 +298,15 @@ func (a *Agent) Run(ctx context.Context) error {
 		} else {
 			slog.Warn("pipeline ended normally (stream EOF?), restarting...", "name", sc.Name, "backoff", backoff)
 		}
+		if ran {
+			a.health.Down(sc.RoomID)
+		} else {
+			why := "拿到了播放地址，但读不到音频（ffmpeg 读流失败或几秒就断）"
+			if err != nil && !strings.Contains(err.Error(), "ffmpeg") {
+				why = "拿到了播放地址，但字幕管线没跑起来：" + shortErr(err)
+			}
+			a.health.Failed(sc.RoomID, "capture", 0, why, backoff)
+		}
 
 		select {
 		case <-time.After(backoff):
@@ -273,24 +317,46 @@ func (a *Agent) Run(ctx context.Context) error {
 	}
 }
 
+func shortErr(err error) string {
+	s := err.Error()
+	if r := []rune(s); len(r) > 120 {
+		s = string(r[:120]) + "…"
+	}
+	return s
+}
+
 // runPipeline runs one cycle of: get stream URL → ffmpeg capture → STT → translate.
-// Returns when the audio stream ends (ffmpeg dies) or ctx is cancelled.
-func (a *Agent) runPipeline(ctx context.Context) error {
+// Returns when the audio stream ends (ffmpeg dies) or ctx is cancelled; ran
+// reports whether audio flowed long enough to count as running.
+func (a *Agent) runPipeline(ctx context.Context) (ran bool, err error) {
 	sc := a.streamer
 
-	// 1. Get live stream URL
-	streamURL, err := stream.GetStreamURL(ctx, sc.RoomID)
+	// 1. Get live stream URL (legacy → v2 → with an account; see streamurl)
+	res, err := a.resolve(ctx)
 	if err != nil {
-		return err
+		return false, err
 	}
-	slog.Info("got stream URL", "name", sc.Name, "room", sc.RoomID)
+	if len(res.Attempts) > 0 {
+		tried := make([]string, len(res.Attempts))
+		for i, t := range res.Attempts {
+			tried[i] = t.String()
+		}
+		slog.Info("got stream URL", "name", sc.Name, "room", sc.RoomID, "via", res.Step,
+			"format", res.Format, "codec", res.Codec, "failed_first", strings.Join(tried, "; "))
+	} else {
+		slog.Info("got stream URL", "name", sc.Name, "room", sc.RoomID, "via", res.Step, "format", res.Format)
+	}
 
 	// 2. Audio capture via ffmpeg
-	audioReader, err := stream.CaptureAudio(ctx, streamURL, nil)
+	rawAudio, err := a.captureAudio(ctx, res.URL)
 	if err != nil {
-		return err
+		return false, err
 	}
+	counted := &countingReader{ReadCloser: rawAudio}
+	audioReader := io.ReadCloser(counted)
 	defer audioReader.Close()
+	stopWatch, healthy := a.watchRunning(ctx, counted)
+	defer func() { stopWatch(); ran = healthy.Load() }()
 
 	// 3. STT: the goroutine below owns the recognizer clients (see runSTT).
 
@@ -359,7 +425,7 @@ func (a *Agent) runPipeline(ctx context.Context) error {
 	}
 
 	translateWg.Wait()
-	return nil
+	return healthy.Load(), nil
 }
 
 // pausableReader wraps an audio reader and discards audio when paused.

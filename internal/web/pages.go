@@ -101,6 +101,7 @@ const indexHTML = `<!DOCTYPE html>
   .badge-deadacct { background: #e9a045; color: #000; }
   .output-card.noacct { outline: 2px solid #ff3b3b; }
   .acct-warn { font-size: 12px; color: #ffb3b3; margin: -8px 0 10px; word-break: break-all; }
+  .pipe-warn { margin: 0 0 10px; }
   .btn { width: 100%; padding: 10px; border: none; border-radius: 6px; font-size: 14px; cursor: pointer; font-weight: bold; transition: all 0.2s; }
   .btn-pause { background: #e94560; color: #fff; }
   .btn-resume { background: #4ecca3; color: #000; }
@@ -199,6 +200,20 @@ function renderStatus(data) {
     badge.textContent = s.live ? t('live') : t('offline');
     statusDiv.appendChild(badge);
     card.appendChild(statusDiv);
+    // Live but no audio pipeline running (e.g. Bilibili gives no stream URL):
+    // say why, instead of a "live" badge that looks fine.
+    var pl = s.pipeline;
+    if (s.live && pl && (pl.state === 'failing' || pl.down_sec >= 30)) {
+      var pw = document.createElement('div');
+      pw.className = 'acct-warn pipe-warn';
+      var mins = Math.floor((pl.down_sec || 0) / 60);
+      var txt = (pl.state === 'failing' ? t('pipeline_down') + ' ' + (pl.reason || '') : t('pipeline_starting'));
+      txt += ' (' + t('pipeline_for') + ' ' + mins + ' ' + t('pipeline_min');
+      if (pl.failures) txt += ', ' + pl.failures + ' ' + t('pipeline_tries');
+      if (pl.next_try) { try { txt += ', ' + t('pipeline_next') + ' ' + new Date(pl.next_try).toLocaleTimeString(); } catch (e) {} }
+      pw.textContent = txt + ')';
+      card.appendChild(pw);
+    }
 
     var outputsDiv = document.createElement('div');
     outputsDiv.className = 'outputs';

@@ -25,6 +25,7 @@ import (
 	"github.com/christian-lee/livesub/internal/bot"
 	"github.com/christian-lee/livesub/internal/config"
 	"github.com/christian-lee/livesub/internal/controller"
+	"github.com/christian-lee/livesub/internal/health"
 	"github.com/christian-lee/livesub/internal/transcript"
 )
 
@@ -34,6 +35,8 @@ type StreamerState struct {
 	Name    string                   `json:"name"`
 	Live    bool                     `json:"live"`
 	Outputs []controller.OutputState `json:"outputs"`
+	// Pipeline: set while a live room has no running audio pipeline (why, since when).
+	Pipeline *health.Room `json:"pipeline,omitempty"`
 }
 
 // StatusResponse is the /api/status response.
@@ -70,6 +73,7 @@ type Server struct {
 
 	mu        sync.RWMutex
 	streamers map[string]*streamerRuntime // streamer name → runtime state
+	health    *health.Tracker             // pipeline health per room (nil = none)
 
 	// WebSocket clients for live status push
 	wsMu      sync.Mutex
@@ -284,6 +288,7 @@ func (s *Server) Start() {
 	mux := http.NewServeMux()
 
 	// Public
+	mux.HandleFunc("/healthz", s.handleHealthz) // LAN only, no login (health.go)
 	mux.HandleFunc("/login", s.handleLoginPage)
 	mux.HandleFunc("/api/login", s.handleLogin)
 	mux.HandleFunc("/api/logout", postOnly(s.handleLogout))
@@ -616,6 +621,9 @@ func (s *Server) streamerStates(filterRooms map[int64]bool) []StreamerState {
 		rt := s.streamers[sc.Name]
 		if rt != nil {
 			state.Live = rt.live
+			if rt.live {
+				state.Pipeline = s.pipelineView(sc.RoomID)
+			}
 			if rt.ctrl != nil {
 				state.Outputs = rt.ctrl.OutputStates()
 			}

@@ -30,7 +30,9 @@ Bot Pool:
 - `internal/agent/` — Agent pipeline (STT → translate → submit)
 - `internal/bot/` — Bot interface, BilibiliBot, Pool (uses `github.com/MatchaCake/bilibili_dm_lib`)
 - `internal/controller/` — Translation routing, ordered sender, pause control; `junk.go` / `filler.go` line filters
-- `internal/audio/` — ffmpeg capture (`capture.go`), Bilibili stream URL fetch (`bilibili.go`)
+- `internal/streamurl/` — Bilibili stream URL with fallbacks (legacy → v2 → room accounts), plain-words reasons
+- `internal/health/` — per-room pipeline state (panel hint, `/healthz` for the Mac alert job)
+- ffmpeg capture and the live monitor come from `bilibili_stream_lib`
 - `internal/stt/` — `deepseek.go` DeepSeek ASR primary (whole-file API, balance query) + `segmenter.go` (cuts live audio at pauses); `google.go` Google Cloud STT streaming client; `apple.go` backup recognizer client, `failover.go` switch policy + Google probe
 - `internal/agent/stt_loop.go` — recognizer chain DeepSeek → Google → Apple (switching, probing, graceful hand-over)
 - `tools/apple-stt-server/` — the backup recognizer service on the Mac mini (Swift + node front, own README)
@@ -495,6 +497,63 @@ punctuation-only text, bracketed annotations (`（嚼 嚼 / 咬 咬）`, `[音�
 refusals; the splitter no longer sends a lone `。` tail. STT confidence is intentionally
 not used — real speech often scores 0–0.2.
 
+## Stream URL: fallbacks, retry pacing, "no subtitles" alert (2026-12-04)
+
+**Incident:** 团长 (room 21396545) 2026-12-04 20:04–22:33, title 「【B限】Content Warning」: no subtitles for the
+whole stream. Every 30 s, 303 times: `get stream url: api error 19001012: 调用bvc-play-url-one出错`. Cause: the
+only request we made was the **legacy `room/v1/Room/playUrl`** (bilibili_stream_lib, anonymous, FLV only), and
+Bilibili now serves some streams **only as HLS-fMP4** (no FLV, no TS) — the legacy request then answers 19001012
+although `get_info` says live. Reproduced the same night on another live 虚拟Gamer room (22886883): legacy →
+19001012, `getRoomPlayInfo` v2 → `http_hls/fmp4` avc/hevc/av1 only; ffmpeg 5.1 in the container reads its audio.
+Same as https://github.com/DcC176/replay-radio/issues/1 (2026-11) and blrec #169. 「B限」 = Bilibili-only, not a
+viewing restriction (the 19:00 「【B限】配音剧」 stream of the same room had FLV and worked anonymously). 19001012
+is also what the legacy request answers for every offline room. `all_special_types: [50]` is on ordinary rooms too.
+
+**`internal/streamurl`** (replaces `stream.GetStreamURL`; the monitor and the ffmpeg capture still come from
+bilibili_stream_lib), in order, each step only if the previous failed:
+1. legacy `playUrl`, anonymous — unchanged, so streams that always worked take the same path;
+2. `xlive/web-room/v2/index/getRoomPlayInfo` anonymous, `protocol=0,1&format=0,1,2&codec=0,1&qn=0&platform=web&ptype=8&dolby=5&panorama=1`
+   (no WBI signature needed as of 2026-12-04); picks FLV > HLS-TS > HLS-fMP4, AVC > HEVC > other, a non-`mcdn`
+   host; URL = host + base_url + extra;
+3. the room's own output accounts (config order, usable ones, ≤ 2): v2 then legacy with `SESSDATA` — for
+   login-only streams. The cookie is only a request header; errors/logs carry step + code + message only.
+Stops early on rate limiting (-352/-412/-509/-799, HTTP 412/429), and before the cookie step on "offline" /
+network errors. Locked, password (`encrypted && !pwd_verified`) and hidden rooms → kind `restricted` ("有观看限制").
+Kinds: `no_play_url`, `restricted`, `rate_limited`, `network`, `offline`, `other`; `(*Error).Reason()` is the
+Chinese one-liner used by the panel and the alert.
+
+**Retry pacing** (`internal/agent/start.go`): stream-URL failures wait **10 s, 30 s, 1, 2, 4, then 5 min**
+(was 1 s doubling to 30 s for everything: 303 requests in 2.5 h → ~35). Other pipeline failures (ffmpeg/CDN 404,
+STT) keep 1 s → 30 s. Logs: WARN `cannot get stream URL reason=… kind=… code=… tried="…"` on the first failure
+and whenever kind/code changes, INFO `still cannot get stream URL failures=N down_for=… retry_in=…` otherwise,
+ERROR `room is live but its audio cannot be fetched` once at 3 min, WARN `got stream URL again after_failures=N`.
+A URL found by a fallback step logs INFO `got stream URL via="v2 anon" format=fmp4 codec=avc failed_first="v1 anon: 19001012 …"`.
+**Telling causes apart next time:** `kind=no_play_url` + `v2 anon: … playurl_info is null` = Bilibili gives no
+stream to anyone we have (login/fan-only or Bilibili-side); `kind=restricted` = locked/password/hidden;
+`kind=rate_limited` = our IP/requests refused (check other rooms); `kind=offline` = monitor lag.
+HLS note: an fMP4 stream adds a few seconds of latency, and its signed playlist URL can expire after ~1 h —
+ffmpeg then exits and the pipeline restarts with a fresh URL in about a second (healthy runs reset the backoff).
+
+**Health** (`internal/health`): per room `offline | starting | running | failing`; running = audio flowed for
+20 s; `stuck` = live and not running for **≥ 3 min**. Panel: red line under the live badge (「⛔ 没有字幕：<reason>
+(已持续 N 分钟, M 次尝试, 下次重试 …)」). **`GET /healthz`** (no login, LAN only: 404 for any request carrying
+`X-Forwarded-For` / `Cf-Connecting-Ip` / `X-Real-Ip` / `Forwarded` or from a public address; 503 when a room is
+stuck) returns every configured room's state, reason, code, failures, next try.
+
+**Alert** (Mac mini, not LiveSub — no bot token on the NAS): launchd `com.matchacake.livesub-pipeline-watch`
+runs `~/worker-runs/bin/jobs/livesub-pipeline-watch.py` every minute: reads `http://192.168.1.111:8899/healthz`,
+messages the **ops alert bot** (`notify-report.py`, `NOTIFY_SERVICES=chris-ops-alert-telegram-bot`): one message
+when a room is stuck (per stream session and reason kind; a changed reason may send one more; ≤ 4 per session,
+recoveries included), one when it recovers, one when the room goes offline still stuck; `/healthz` unreachable for
+10 min → one message, one when back. A LiveSub restart mid-stream starts over silently. `--dry-run` prints and
+changes nothing. State `~/Library/Application Support/livesub-pipeline-watch/state.json`, log
+`~/Library/Logs/livesub-pipeline-watch/check.log`; tests `~/worker-runs/livesub-playurl-fix/tests/test_pipeline_watch.py`
+(`/usr/bin/python3` is 3.9: keep the script 3.9-compatible).
+
+**Check a deployment without a live room of ours:** `docker exec livesub livesub stream-test [--skip-legacy]
+[--seconds N] <room_id>` — any live room: prints each step tried, the URL's step/format/codec and reads N s of
+audio with the same ffmpeg capture (anonymous steps only; no STT, no translation, no danmaku).
+
 ## Bilibili cookie auto-refresh (2026-10-28)
 
 `internal/auth/refresh.go` runs Bilibili's official web cookie refresh (same flow as
@@ -514,7 +573,7 @@ bili-digest `refresh.py`): cookie/info → correspond (RSA-OAEP-SHA256 `refresh_
 
 ## Dependencies
 - `github.com/MatchaCake/bilibili_dm_lib` — Danmaku sending
-- `github.com/MatchaCake/bilibili_stream_lib` — Stream monitoring & audio capture
+- `github.com/MatchaCake/bilibili_stream_lib` — Stream monitoring & audio capture (its `GetStreamURL` is no longer used: see Stream URL)
 - `cloud.google.com/go/speech` — Google STT (DeepSeek ASR is plain HTTPS, no SDK)
 - `google.golang.org/genai` — Gemini (DeepSeek translation is plain HTTPS, no SDK)
 - `github.com/mattn/go-sqlite3` — SQLite

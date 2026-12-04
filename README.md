@@ -140,6 +140,16 @@ go build -o livesub ./cmd/livesub
 
 Open `http://localhost:8899` for the control panel.
 
+```bash
+# Check that a live room's audio can be fetched (no STT, no translation, no danmaku)
+./livesub stream-test [--skip-legacy] [--seconds 5] <room_id>
+```
+
+Stream URLs: the legacy `room/v1/Room/playUrl` first, then `getRoomPlayInfo` v2 (FLV / HLS-TS / HLS-fMP4 —
+some streams are fMP4 only, where the legacy request answers 19001012), then the room's bot accounts. A room
+that is live without audio for 3 minutes shows a red line on its panel card and `stuck: true` on the LAN-only
+`GET /healthz` (read by an alert job on the Mac mini). Details: CLAUDE.md, "Stream URL".
+
 ### Docker
 
 ```bash
