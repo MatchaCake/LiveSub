@@ -79,7 +79,8 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 }
 
 func directLANRequest(r *http.Request) bool {
-	for _, h := range []string{"X-Forwarded-For", "X-Real-Ip", "Cf-Connecting-Ip", "Forwarded", "True-Client-Ip"} {
+	for _, h := range []string{"X-Forwarded-For", "X-Real-Ip", "Cf-Connecting-Ip", "Forwarded", "True-Client-Ip",
+		"Cf-Ray", "Cdn-Loop", "Cf-Visitor", "X-Forwarded-Proto", "X-Forwarded-Host"} {
 		if r.Header.Get(h) != "" {
 			return false
 		}

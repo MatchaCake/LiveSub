@@ -133,40 +133,77 @@ func (a *Agent) logURLFailure(u *urlRetry, e *streamurl.Error, wait time.Duratio
 	}
 }
 
-// countingReader counts the audio bytes read (to tell a running pipeline).
+// countingReader counts the audio bytes read and when the last ones came.
 type countingReader struct {
 	io.ReadCloser
-	n atomic.Int64
+	n    atomic.Int64
+	last atomic.Int64 // UnixNano of the last non-empty read
 }
 
 func (c *countingReader) Read(p []byte) (int, error) {
 	n, err := c.ReadCloser.Read(p)
-	c.n.Add(int64(n))
+	if n > 0 {
+		c.n.Add(int64(n))
+		c.last.Store(time.Now().UnixNano())
+	}
 	return n, err
 }
 
-// watchRunning marks the room running once audio has flowed for runningAfter.
-// Returns a stop func; healthy reports whether it fired.
+// defaultStallAfter: a running pipeline with no audio for this long is
+// reported down (ffmpeg alive but the CDN stopped sending): the panel and the
+// alert see it although the pipeline has not ended.
+const defaultStallAfter = 60 * time.Second
+
+// watchRunning reports the pipeline's audio to the health tracker, checking
+// every second: running once audio has flowed and the pipeline is
+// runningAfter old; down (with a reason) while no audio came for stallAfter;
+// running again when it comes back. Returns a stop func; healthy reports
+// whether it was ever running.
 func (a *Agent) watchRunning(ctx context.Context, cr *countingReader) (stop func(), healthy *atomic.Bool) {
 	healthy = &atomic.Bool{}
 	after := a.runningAfter
 	if after <= 0 {
 		after = defaultRunningAfter
 	}
+	stall := a.stallAfter
+	if stall <= 0 {
+		stall = defaultStallAfter
+	}
+	tick := min(time.Second, after/2)
+	start := time.Now()
 	done := make(chan struct{})
 	go func() {
-		t := time.NewTimer(after)
+		t := time.NewTicker(tick)
 		defer t.Stop()
-		select {
-		case <-t.C:
-		case <-done:
-			return
-		case <-ctx.Done():
-			return
-		}
-		if cr.n.Load() > 0 {
-			healthy.Store(true)
-			a.health.Running(a.streamer.RoomID)
+		running, stalled := false, false
+		for {
+			select {
+			case <-t.C:
+			case <-done:
+				return
+			case <-ctx.Done():
+				return
+			}
+			now := time.Now()
+			if cr.n.Load() == 0 || now.Sub(start) < after {
+				continue
+			}
+			quiet := now.Sub(time.Unix(0, cr.last.Load()))
+			switch {
+			case quiet >= stall && !stalled && running:
+				stalled = true
+				a.health.Down(a.streamer.RoomID)
+				a.health.Failed(a.streamer.RoomID, "stalled", 0,
+					"直播音频卡住了（ffmpeg 还在，但已经 "+itoa(int(quiet/time.Second))+" 秒没有数据）", 0)
+				slog.Warn("audio stalled", "name", a.streamer.Name, "quiet", quiet.Round(time.Second))
+			case quiet < stall && (!running || stalled):
+				if stalled {
+					slog.Info("audio flowing again", "name", a.streamer.Name)
+				}
+				running, stalled = true, false
+				healthy.Store(true)
+				a.health.Running(a.streamer.RoomID)
+			}
 		}
 	}()
 	var once atomic.Bool

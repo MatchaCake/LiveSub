@@ -169,7 +169,10 @@ func (t *Tracker) Failed(id int64, kind string, code int, reason string, retryIn
 		r.ReasonKind, r.Code, r.Reason = kind, code, reason
 		r.Failures++
 		r.LastTry = now
-		r.NextTry = now.Add(retryIn)
+		r.NextTry = time.Time{}
+		if retryIn > 0 {
+			r.NextTry = now.Add(retryIn)
+		}
 	})
 }
 

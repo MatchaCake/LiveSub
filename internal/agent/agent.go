@@ -66,6 +66,7 @@ type Agent struct {
 	capture      func(ctx context.Context, url string) (io.ReadCloser, error)
 	urlBackoff   []time.Duration
 	runningAfter time.Duration
+	stallAfter   time.Duration
 }
 
 // primaryRecognizer is the part of *stt.GoogleSTT / *stt.DeepSeekSTT the pipeline uses.

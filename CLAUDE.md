@@ -534,10 +534,12 @@ stream to anyone we have (login/fan-only or Bilibili-side); `kind=restricted` = 
 HLS note: an fMP4 stream adds a few seconds of latency, and its signed playlist URL can expire after ~1 h —
 ffmpeg then exits and the pipeline restarts with a fresh URL in about a second (healthy runs reset the backoff).
 
-**Health** (`internal/health`): per room `offline | starting | running | failing`; running = audio flowed for
-20 s; `stuck` = live and not running for **≥ 3 min**. Panel: red line under the live badge (「⛔ 没有字幕：<reason>
+**Health** (`internal/health`): per room `offline | starting | running | failing`; running = audio flowing and
+the pipeline ≥ 20 s old (checked every second); a running pipeline with **no audio for 60 s** (ffmpeg alive, CDN
+silent) is reported `failing` / `stalled` (WARN `audio stalled`) until audio comes back — it is not restarted for
+that; `stuck` = live and not running for **≥ 3 min**. Panel: red line under the live badge (「⛔ 没有字幕：<reason>
 (已持续 N 分钟, M 次尝试, 下次重试 …)」). **`GET /healthz`** (no login, LAN only: 404 for any request carrying
-`X-Forwarded-For` / `Cf-Connecting-Ip` / `X-Real-Ip` / `Forwarded` or from a public address; 503 when a room is
+`X-Forwarded-For` / `Cf-Connecting-Ip` / `Cf-Ray` / `Cdn-Loop` / `X-Real-Ip` / `Forwarded` … or from a public address; 503 when a room is
 stuck) returns every configured room's state, reason, code, failures, next try.
 
 **Alert** (Mac mini, not LiveSub — no bot token on the NAS): launchd `com.matchacake.livesub-pipeline-watch`

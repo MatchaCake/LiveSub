@@ -140,3 +140,42 @@ func TestWatchRunning(t *testing.T) {
 		t.Errorf("stopped early but running: %+v", r)
 	}
 }
+
+// Running, then the CDN stops sending while ffmpeg stays alive: reported as
+// stalled (failing, so the 3-minute alert can fire), and running again when
+// audio comes back.
+func TestWatchRunningStall(t *testing.T) {
+	tr := health.New()
+	tr.Live(9, "x")
+	a := New(config.StreamerConfig{Name: "x", RoomID: 9}, nil, nil)
+	a.WithHealth(tr)
+	a.runningAfter = 20 * time.Millisecond
+	a.stallAfter = 150 * time.Millisecond
+	pr, pw := io.Pipe()
+	cr := &countingReader{ReadCloser: pr}
+	go io.Copy(io.Discard, cr)
+	stop, healthy := a.watchRunning(context.Background(), cr)
+	defer stop()
+	defer pw.Close()
+	pw.Write(make([]byte, 320))
+	waitState := func(want string) health.Room {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if r, _ := tr.Get(9); r.State == want {
+				return r
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		r, _ := tr.Get(9)
+		t.Fatalf("state = %s, want %s (%+v)", r.State, want, r)
+		return r
+	}
+	waitState(health.StateRunning)
+	r := waitState(health.StateFailing) // nothing written for 150 ms
+	if r.ReasonKind != "stalled" || r.DownSince.IsZero() || !r.NextTry.IsZero() || !healthy.Load() {
+		t.Errorf("stalled: %+v", r)
+	}
+	pw.Write(make([]byte, 320))
+	waitState(health.StateRunning)
+}

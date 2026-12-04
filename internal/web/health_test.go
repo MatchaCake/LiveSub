@@ -72,7 +72,7 @@ func TestHealthzReportsStuckRoom(t *testing.T) {
 // The panel is also published through Cloudflare: /healthz is not.
 func TestHealthzLANOnly(t *testing.T) {
 	s, _, _ := healthServer(t)
-	for _, h := range []string{"X-Forwarded-For", "Cf-Connecting-Ip", "X-Real-Ip", "Forwarded"} {
+	for _, h := range []string{"X-Forwarded-For", "Cf-Connecting-Ip", "X-Real-Ip", "Forwarded", "Cf-Ray", "Cdn-Loop"} {
 		if w := getHealthz(s, map[string]string{h: "203.0.113.9"}); w.Code != http.StatusNotFound {
 			t.Errorf("%s: %d", h, w.Code)
 		}
